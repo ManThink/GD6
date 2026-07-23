@@ -1,0 +1,10 @@
+{
+  "cellular": {
+    "enabled": true,
+    "apn": "cmnet",
+    "username": "",
+    "password": "",
+    "pin": "",
+    "priority": "backup"
+  }
+}

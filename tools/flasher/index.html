@@ -1,0 +1,594 @@
+<!DOCTYPE html>
+<html lang="zh">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>ESP Flasher · 串口烧录工具</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Manrope:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;700&display=swap" rel="stylesheet">
+<style>
+:root{
+  --bg:#f4f5f4;
+  --panel:#ffffff;
+  --panel-2:#fbfcfb;
+  --ink:#15181b;
+  --ink-2:#4a5158;
+  --muted:#878f96;
+  --faint:#aeb4b9;
+  --line:#e7e9e7;
+  --line-2:#eef0ee;
+  --accent:#00a878;
+  --accent-ink:#067a59;
+  --accent-bright:#00e5a0;
+  --accent-soft:#e7f7f1;
+  --accent-soft-2:#f0faf6;
+  --danger:#d4503c;
+  --danger-soft:#fbeae6;
+  --warn:#c98a16;
+  --radius:11px;
+  --radius-sm:8px;
+  --shadow:0 1px 2px rgba(20,24,28,.04), 0 6px 20px -12px rgba(20,24,28,.18);
+  --mono:'JetBrains Mono',ui-monospace,SFMono-Regular,Menlo,monospace;
+  --sans:'Manrope',system-ui,-apple-system,sans-serif;
+}
+*{box-sizing:border-box}
+html,body{margin:0;height:100%}
+body{
+  background:var(--bg);
+  color:var(--ink);
+  font-family:var(--sans);
+  font-size:14px;
+  line-height:1.5;
+  -webkit-font-smoothing:antialiased;
+  text-rendering:optimizeLegibility;
+}
+button{font-family:inherit;cursor:pointer}
+input,select{font-family:inherit}
+::selection{background:var(--accent-soft);color:var(--accent-ink)}
+
+#app{max-width:1320px;margin:0 auto;padding:22px 26px 56px;min-height:100%}
+
+/* ---------- top bar ---------- */
+.topbar{
+  display:flex;align-items:center;justify-content:space-between;gap:16px;
+  padding:6px 2px 20px;
+}
+.brand{display:flex;align-items:center;gap:13px}
+.brand .mark{
+  width:38px;height:38px;border-radius:10px;position:relative;flex:none;
+  background:linear-gradient(150deg,#10221d,#1c2a26);
+  display:grid;place-items:center;box-shadow:var(--shadow);
+}
+.brand .mark::before{
+  content:"";width:13px;height:13px;border-radius:50%;
+  background:var(--accent-bright);
+  box-shadow:0 0 0 4px rgba(0,229,160,.18), 0 0 14px rgba(0,229,160,.5);
+}
+.brand .titles{display:flex;flex-direction:column;line-height:1.15}
+.brand .t1{font-weight:800;font-size:16px;letter-spacing:-.01em}
+.brand .t2{font-family:var(--mono);font-size:11px;color:var(--muted);letter-spacing:.02em}
+.top-actions{display:flex;align-items:center;gap:10px}
+
+.status-pill{
+  display:flex;align-items:center;gap:8px;
+  padding:7px 13px 7px 11px;border-radius:999px;
+  background:var(--panel);border:1px solid var(--line);
+  font-family:var(--mono);font-size:12px;color:var(--ink-2);box-shadow:var(--shadow);
+}
+.status-pill .dot{width:8px;height:8px;border-radius:50%;background:var(--faint);transition:.3s}
+.status-pill[data-state="connected"] .dot{background:var(--accent-bright);box-shadow:0 0 0 3px rgba(0,229,160,.2)}
+.status-pill[data-state="busy"] .dot{background:var(--warn);animation:pulse 1s infinite}
+.status-pill[data-state="error"] .dot{background:var(--danger)}
+@keyframes pulse{0%,100%{opacity:1}50%{opacity:.3}}
+
+.lang-toggle{
+  display:flex;background:var(--panel);border:1px solid var(--line);border-radius:999px;
+  padding:3px;box-shadow:var(--shadow);
+}
+.navlink{display:inline-flex;align-items:center;gap:7px;text-decoration:none;padding:8px 14px;border-radius:999px;
+  background:var(--panel);border:1px solid var(--line);box-shadow:var(--shadow);color:var(--ink);font-size:12.5px;font-weight:700}
+.navlink:hover{border-color:var(--faint)}
+.navlink svg{width:14px;height:14px;color:var(--accent-ink)}
+.lang-toggle button{
+  border:0;background:transparent;color:var(--muted);
+  font-size:12px;font-weight:700;padding:5px 11px;border-radius:999px;transition:.2s;
+}
+.lang-toggle button.on{background:var(--ink);color:#fff}
+
+/* ---------- layout ---------- */
+.top-row{display:grid;grid-template-columns:1fr 1fr;gap:18px;margin-bottom:18px;align-items:stretch}
+.top-row .card{display:flex;flex-direction:column}
+.top-row .card .card-b{flex:1}
+.grid{display:grid;grid-template-columns:1fr;gap:18px;align-items:start}
+@media(max-width:980px){.grid,.top-row{grid-template-columns:1fr}}
+.col{display:flex;flex-direction:column;gap:18px;min-width:0}
+
+.card{
+  background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);
+  box-shadow:var(--shadow);overflow:hidden;
+}
+.card-h{
+  display:flex;align-items:center;justify-content:space-between;gap:12px;
+  padding:14px 16px;border-bottom:1px solid var(--line-2);
+}
+.card-h .ht{display:flex;align-items:center;gap:9px;font-weight:700;font-size:13.5px}
+.card-h .ht .idx{font-family:var(--mono);font-size:11px;color:var(--accent-ink);
+  background:var(--accent-soft);border-radius:5px;padding:2px 6px;font-weight:700}
+.card-h .hsub{font-family:var(--mono);font-size:11px;color:var(--faint)}
+.card-b{padding:16px}
+
+/* ---------- connection ---------- */
+.conn-row{display:grid;grid-template-columns:1fr auto;gap:12px;align-items:end}
+.field{display:flex;flex-direction:column;gap:6px;min-width:0}
+.field label{font-size:11px;font-weight:700;color:var(--muted);text-transform:uppercase;letter-spacing:.06em}
+.select-wrap{position:relative}
+.select-wrap::after{content:"";position:absolute;right:12px;top:50%;width:7px;height:7px;
+  border-right:2px solid var(--muted);border-bottom:2px solid var(--muted);
+  transform:translateY(-65%) rotate(45deg);pointer-events:none}
+select,input.txt{
+  width:100%;appearance:none;background:var(--panel-2);border:1px solid var(--line);
+  border-radius:var(--radius-sm);padding:10px 12px;font-size:13px;color:var(--ink);
+  font-family:var(--mono);transition:.15s;
+}
+select{padding-right:30px}
+select:focus,input.txt:focus,input.addr:focus{outline:none;border-color:var(--accent);
+  box-shadow:0 0 0 3px var(--accent-soft)}
+
+.btn{
+  display:inline-flex;align-items:center;justify-content:center;gap:8px;
+  border:1px solid var(--line);background:var(--panel);color:var(--ink);
+  border-radius:var(--radius-sm);padding:10px 16px;font-size:13px;font-weight:700;
+  transition:.15s;white-space:nowrap;
+}
+.btn:hover{border-color:var(--faint);background:var(--panel-2)}
+.btn:active{transform:translateY(1px)}
+.btn:disabled{opacity:.45;cursor:not-allowed;transform:none}
+.btn.primary{background:var(--accent);border-color:var(--accent);color:#04140f}
+.btn.primary:hover{background:#00b884;border-color:#00b884}
+.btn.ghost{background:transparent}
+.btn.danger{color:var(--danger);border-color:var(--danger-soft);background:var(--danger-soft)}
+.btn.danger:hover{background:#f7ddd6}
+.btn.lg{padding:13px 20px;font-size:14px}
+.btn .ic{width:15px;height:15px;flex:none}
+.btn.block{width:100%}
+
+.port-line{
+  margin-top:13px;display:flex;align-items:center;gap:9px;
+  font-family:var(--mono);font-size:12px;color:var(--ink-2);
+  padding:10px 12px;background:var(--panel-2);border:1px dashed var(--line);border-radius:var(--radius-sm);
+}
+.port-line .pdot{width:7px;height:7px;border-radius:50%;background:var(--faint);flex:none}
+.port-line.active .pdot{background:var(--accent-bright)}
+.port-line .muted{color:var(--faint)}
+
+/* ---------- chip info ---------- */
+.chip-grid{display:grid;grid-template-columns:1fr 1fr;gap:1px;background:var(--line-2);
+  border:1px solid var(--line-2);border-radius:var(--radius-sm);overflow:hidden}
+.chip-cell{background:var(--panel);padding:12px 13px;display:flex;flex-direction:column;gap:3px}
+.chip-cell .k{font-size:10.5px;font-weight:700;color:var(--muted);text-transform:uppercase;letter-spacing:.06em}
+.chip-cell .v{font-family:var(--mono);font-size:13.5px;font-weight:500;color:var(--ink);word-break:break-all}
+.chip-cell .v.empty{color:var(--faint)}
+.chip-cell.full{grid-column:1/-1}
+.chip-badge{display:inline-flex;align-items:center;gap:6px;font-family:var(--mono);font-size:12px;
+  background:var(--accent-soft);color:var(--accent-ink);padding:3px 9px;border-radius:6px;font-weight:700;width:fit-content}
+
+/* ---------- flash table ---------- */
+.flash-mode{display:flex;gap:6px;padding:4px;margin-bottom:16px;background:var(--panel-2);
+  border:1px solid var(--line);border-radius:var(--radius-sm)}
+.flash-mode label{flex:1;cursor:pointer}
+.flash-mode input{position:absolute;opacity:0;pointer-events:none}
+.flash-mode span{display:flex;align-items:center;justify-content:center;padding:8px 12px;border-radius:6px;
+  color:var(--muted);font-size:12.5px;font-weight:700;transition:.15s}
+.flash-mode input:checked + span{background:var(--panel);color:var(--accent-ink);box-shadow:var(--shadow)}
+.flash-mode input:focus-visible + span{outline:2px solid var(--accent);outline-offset:1px}
+#full-flash-panel{padding:4px 0 12px}
+#full-flash-panel label{display:block;margin-bottom:6px;font-size:11px;font-weight:700;color:var(--muted);
+  text-transform:uppercase;letter-spacing:.06em}
+.full-warning{margin:9px 0 0;padding:9px 11px;border-radius:var(--radius-sm);background:#fdf6e6;
+  border:1px solid #f1e2bd;color:#7a5d14;font-size:12px}
+.ftable{display:flex;flex-direction:column}
+.fhead,.frow{display:grid;grid-template-columns:30px 1.35fr 118px 1.5fr 78px;gap:10px;align-items:center}
+.fhead{padding:0 4px 9px;font-size:10.5px;font-weight:700;color:var(--muted);
+  text-transform:uppercase;letter-spacing:.05em}
+.fhead .r{text-align:right}
+.frow{
+  padding:11px 4px;border-top:1px solid var(--line-2);position:relative;transition:.15s;
+}
+.frow.dragover{background:var(--accent-soft-2);border-radius:8px}
+.frow.off{opacity:.5}
+.frow.flashing{background:var(--accent-soft-2)}
+.chk{display:grid;place-items:center}
+.chk input{appearance:none;width:17px;height:17px;border:1.5px solid var(--faint);border-radius:5px;
+  cursor:pointer;position:relative;transition:.15s;background:var(--panel)}
+.chk input:checked{background:var(--accent);border-color:var(--accent)}
+.chk input:checked::after{content:"";position:absolute;left:5px;top:2px;width:4px;height:8px;
+  border:solid #04140f;border-width:0 2px 2px 0;transform:rotate(45deg)}
+.frow-label{display:flex;flex-direction:column;gap:1px;min-width:0}
+.frow-label .nm{font-weight:700;font-size:13px}
+.frow-label .hint{font-family:var(--mono);font-size:10.5px;color:var(--faint)}
+input.addr{width:100%;appearance:none;background:var(--panel-2);border:1px solid var(--line);
+  border-radius:7px;padding:8px 9px;font-size:12.5px;color:var(--accent-ink);font-family:var(--mono);font-weight:500}
+.filecell{min-width:0}
+.file-btn{
+  width:100%;display:flex;align-items:center;gap:8px;border:1px dashed var(--line);
+  background:var(--panel-2);border-radius:7px;padding:8px 10px;font-size:12px;color:var(--muted);
+  font-family:var(--mono);transition:.15s;overflow:hidden;text-align:left;
+}
+.file-btn:hover{border-color:var(--accent);color:var(--accent-ink);background:var(--accent-soft-2)}
+.file-btn.has{border-style:solid;border-color:var(--line);color:var(--ink);background:var(--panel)}
+.file-btn .fn{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1}
+.file-btn .clear{flex:none;opacity:.5;font-weight:700}
+.file-btn .clear:hover{opacity:1;color:var(--danger)}
+.fsize{font-family:var(--mono);font-size:12px;color:var(--ink-2);text-align:right}
+.fsize.empty{color:var(--faint)}
+.rowbar{position:absolute;left:4px;right:4px;bottom:1px;height:2px;background:transparent;border-radius:2px;overflow:hidden}
+.rowbar i{display:block;height:100%;width:0;background:var(--accent-bright);transition:width .2s}
+
+.flash-foot{display:flex;align-items:center;justify-content:space-between;gap:14px;
+  margin-top:16px;padding-top:15px;border-top:1px solid var(--line-2)}
+.flash-opts{display:flex;align-items:center;gap:16px;flex-wrap:wrap}
+.opt{display:flex;align-items:center;gap:7px;font-size:12px;color:var(--ink-2)}
+.opt .mini-sel{display:flex;align-items:center;gap:6px}
+.opt select{padding:6px 26px 6px 9px;font-size:12px;border-radius:6px}
+.switch{position:relative;width:34px;height:19px;flex:none}
+.switch input{opacity:0;width:0;height:0}
+.switch .sl{position:absolute;inset:0;background:var(--line);border-radius:999px;transition:.2s;cursor:pointer}
+.switch .sl::before{content:"";position:absolute;left:2px;top:2px;width:15px;height:15px;background:#fff;
+  border-radius:50%;transition:.2s;box-shadow:0 1px 2px rgba(0,0,0,.2)}
+.switch input:checked + .sl{background:var(--accent)}
+.switch input:checked + .sl::before{transform:translateX(15px)}
+
+.actions{display:flex;gap:10px;flex-wrap:wrap}
+
+/* ---------- post-flash GatewayID ---------- */
+.gw-panel{
+  margin-top:14px;padding:14px 14px 12px;border:1px solid var(--line-2);
+  border-radius:var(--radius-sm);background:var(--panel-2);
+  display:flex;flex-direction:column;gap:12px;
+}
+.gw-panel .gw-head{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}
+.gw-panel .gw-hint{font-size:11.5px;color:var(--muted);line-height:1.45;margin:0}
+.gw-fields{display:grid;grid-template-columns:1fr 1fr;gap:12px}
+@media(max-width:640px){.gw-fields{grid-template-columns:1fr}}
+.gw-fields .field input.txt{font-size:12.5px}
+.gw-fields.disabled{opacity:.45;pointer-events:none}
+
+/* ---------- console ---------- */
+.console-card{display:flex;flex-direction:column}
+.tabs{display:flex;gap:4px}
+.tab{border:0;background:transparent;color:var(--muted);font-weight:700;font-size:12.5px;
+  padding:7px 12px;border-radius:7px;transition:.15s;display:flex;align-items:center;gap:7px}
+.tab:hover{color:var(--ink-2);background:var(--panel-2)}
+.tab.on{background:var(--ink);color:#fff}
+.tab .badge{font-family:var(--mono);font-size:10px;background:rgba(255,255,255,.18);padding:1px 5px;border-radius:4px}
+.tab:not(.on) .badge{background:var(--line);color:var(--muted)}
+
+.console-tools{display:flex;align-items:center;gap:8px}
+.itool{width:30px;height:30px;display:grid;place-items:center;border-radius:7px;border:1px solid var(--line);
+  background:var(--panel);color:var(--muted);transition:.15s}
+.itool:hover{color:var(--ink);border-color:var(--faint)}
+.itool svg{width:15px;height:15px}
+
+.term{
+  flex:1;min-height:300px;max-height:46vh;overflow-y:auto;background:#0e1413;
+  font-family:var(--mono);font-size:12.5px;line-height:1.65;padding:14px 16px;color:#cfe3dc;
+}
+.term::-webkit-scrollbar{width:9px}
+.term::-webkit-scrollbar-thumb{background:#26332f;border-radius:9px;border:2px solid #0e1413}
+.term .ln{white-space:pre-wrap;word-break:break-word;display:flex;gap:10px}
+.term .ln .ts{color:#4d6158;flex:none;-webkit-user-select:none;user-select:none}
+.term .ln .tx{flex:1}
+.term .ln.info .tx{color:#cfe3dc}
+.term .ln.ok .tx{color:#37e0a0;font-weight:500}
+.term .ln.warn .tx{color:#ffcf6b}
+.term .ln.err .tx{color:#ff8a72;font-weight:500}
+.term .ln.dim .tx{color:#6f8279}
+.term .ln.cmd .tx{color:#7fd1ff}
+.term .empty-state{color:#4d6158;display:flex;flex-direction:column;gap:6px;height:100%;
+  justify-content:center;align-items:center;text-align:center}
+.term .empty-state svg{width:34px;height:34px;opacity:.5}
+.mono-hide{display:none !important}
+
+.progress-wrap{padding:12px 16px;border-top:1px solid var(--line-2);background:var(--panel-2);
+  display:flex;flex-direction:column;gap:8px}
+.progress-top{display:flex;align-items:center;justify-content:space-between;font-size:12px}
+.progress-top .pl{color:var(--ink-2);font-weight:600;display:flex;align-items:center;gap:8px}
+.progress-top .pl .stage{font-family:var(--mono);color:var(--accent-ink)}
+.progress-top .pr{font-family:var(--mono);color:var(--ink);font-weight:700}
+.pbar{height:7px;background:var(--line);border-radius:999px;overflow:hidden}
+.pbar i{display:block;height:100%;width:0;border-radius:999px;
+  background:linear-gradient(90deg,var(--accent),var(--accent-bright));transition:width .25s}
+.pbar.indet i{width:35% !important;animation:indet 1.1s infinite ease-in-out}
+@keyframes indet{0%{margin-left:-35%}100%{margin-left:100%}}
+
+/* monitor input */
+.mon-input{display:flex;gap:8px;padding:10px 12px;border-top:1px solid var(--line-2);background:var(--panel)}
+.mon-input input{flex:1;background:var(--panel-2);border:1px solid var(--line);border-radius:7px;
+  padding:8px 11px;font-family:var(--mono);font-size:12.5px}
+.mon-input input:focus{outline:none;border-color:var(--accent);box-shadow:0 0 0 3px var(--accent-soft)}
+
+/* banner */
+.banner{display:none;align-items:flex-start;gap:12px;padding:13px 15px;margin-bottom:18px;
+  border-radius:var(--radius);font-size:13px;line-height:1.5}
+.banner.show{display:flex}
+.banner.warn{background:#fdf6e6;border:1px solid #f1e2bd;color:#7a5d14}
+.banner.err{background:var(--danger-soft);border:1px solid #f0cabf;color:#9c3a29}
+.banner .bic{flex:none;width:18px;height:18px;margin-top:1px}
+.banner b{font-weight:800}
+.banner a{color:inherit;font-weight:700}
+
+.userbox{display:flex;align-items:center;gap:8px}
+.uchip{font-family:var(--mono);font-size:12px;font-weight:700;color:var(--ink-2);
+  background:var(--panel);border:1px solid var(--line);border-radius:999px;padding:6px 12px}
+.uchip .role{color:var(--accent-ink)}
+.uchip .role.operator{color:var(--info)}
+#nav-admin.hide{display:none}
+.hidden{display:none !important}
+.foot-note{font-family:var(--mono);font-size:11px;color:var(--faint);text-align:center;margin-top:26px;line-height:1.7}
+.foot-note a{color:var(--accent-ink);text-decoration:none}
+</style>
+</head>
+<body>
+<div id="app">
+
+  <header class="topbar">
+    <div class="brand">
+      <div class="mark"></div>
+      <div class="titles">
+        <div class="t1" data-i18n="app_name">ESP 串口烧录工具</div>
+        <div class="t2">esptool-js · WebSerial · ESP32 / S2 / S3 / C3 / C6 / H2</div>
+      </div>
+    </div>
+    <div class="top-actions">
+      <a class="navlink" id="nav-admin" href="admin.html">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 7v10a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2V9a2 2 0 0 0-2-2h-7L9.6 4.6A2 2 0 0 0 8.2 4H5a2 2 0 0 0-2 2Z"/></svg>
+        <span data-i18n="nav_admin">管理后台</span>
+      </a>
+      <div class="status-pill" id="status" data-state="idle">
+        <span class="dot"></span><span class="stxt" data-i18n="st_idle">未连接</span>
+      </div>
+      <div class="userbox" id="userbox" style="display:none">
+        <span class="uchip" id="uchip"></span>
+        <button class="navlink" id="btn-logout" type="button">登出</button>
+      </div>
+      <div class="lang-toggle" id="lang">
+        <button data-lang="zh" class="on">中</button>
+        <button data-lang="en">EN</button>
+      </div>
+    </div>
+  </header>
+
+  <div class="banner warn" id="serial-banner">
+    <svg class="bic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 9v4M12 17h.01M10.3 3.9 1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0Z"/></svg>
+    <div><b data-i18n="ban_title">浏览器不支持 WebSerial</b><br><span data-i18n="ban_body">本工具需要在桌面版 Chrome / Edge / Opera 中打开（非隐私窗口、非内嵌预览）。如果你正在预览面板中查看，请点击右上角在新标签页中打开。</span></div>
+  </div>
+
+  <div class="top-row">
+
+      <!-- connection -->
+      <div class="card">
+        <div class="card-h">
+          <div class="ht"><span class="idx">01</span><span data-i18n="c_conn">连接设备</span></div>
+          <div class="hsub">Web Serial</div>
+        </div>
+        <div class="card-b">
+          <div class="conn-row">
+            <div class="field">
+              <label data-i18n="f_baud">连接波特率</label>
+              <div class="select-wrap">
+                <select id="baud">
+                  <option value="115200">115200</option>
+                  <option value="230400">230400</option>
+                  <option value="460800">460800</option>
+                  <option value="921600" selected>921600</option>
+                  <option value="1500000">1500000</option>
+                </select>
+              </div>
+            </div>
+            <button class="btn primary" id="btn-connect">
+              <svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1"><path d="M9 7V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v3M5 7h14M7 7v11a3 3 0 0 0 3 3h4a3 3 0 0 0 3-3V7"/></svg>
+              <span data-i18n="b_connect">选择串口并连接</span>
+            </button>
+          </div>
+          <div class="port-line" id="port-line">
+            <span class="pdot"></span>
+            <span id="port-name" class="muted" data-i18n="p_none">尚未选择串口</span>
+          </div>
+        </div>
+      </div>
+
+      <!-- chip info -->
+      <div class="card">
+        <div class="card-h">
+          <div class="ht"><span class="idx">02</span><span data-i18n="c_chip">芯片信息</span></div>
+          <div class="hsub" id="chip-sub">—</div>
+        </div>
+        <div class="card-b">
+          <div class="chip-grid">
+            <div class="chip-cell full">
+              <span class="k" data-i18n="k_chip">芯片型号</span>
+              <span class="v empty" id="i-chip" data-i18n="dash_connect">连接后读取</span>
+            </div>
+            <div class="chip-cell">
+              <span class="k" data-i18n="k_mac">MAC 地址</span>
+              <span class="v empty" id="i-mac">—</span>
+            </div>
+            <div class="chip-cell">
+              <span class="k" data-i18n="k_flash">Flash 容量</span>
+              <span class="v empty" id="i-flash">—</span>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div class="grid">
+      <div class="col">
+
+      <!-- flash table -->
+      <div class="card">
+        <div class="card-h">
+          <div class="ht"><span class="idx">03</span><span data-i18n="c_flash">分区烧录表</span></div>
+          <button class="btn ghost" id="btn-refresh" style="padding:6px 11px;font-size:12px">
+            <svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" style="width:14px;height:14px"><path d="M21 12a9 9 0 1 1-2.64-6.36M21 3v6h-6"/></svg>
+            <span data-i18n="b_refresh">刷新列表</span>
+          </button>
+        </div>
+        <div class="card-b">
+          <div class="flash-mode" role="radiogroup" aria-label="Flash mode">
+            <label><input type="radio" name="flash-mode" id="mode-full" value="full" checked><span data-i18n="mode_full">完全烧录</span></label>
+            <label><input type="radio" name="flash-mode" id="mode-partition" value="partition"><span data-i18n="mode_partition">分区烧录</span></label>
+          </div>
+
+          <div id="full-flash-panel">
+            <label for="full-image-select" data-i18n="full_image">Region 完整镜像</label>
+            <div class="select-wrap"><select id="full-image-select"><option value="">选择完整镜像…</option></select></div>
+            <p class="full-warning" data-i18n="full_warning">将擦除整片 8MB Flash，包括 NVS 和旧配置。</p>
+          </div>
+
+          <div id="partition-flash-panel" hidden>
+            <div class="ftable" id="ftable">
+              <div class="fhead">
+                <div></div>
+                <div data-i18n="th_part">分区</div>
+                <div data-i18n="th_addr">偏移地址</div>
+                <div data-i18n="th_file">镜像文件</div>
+                <div class="r" data-i18n="th_size">大小</div>
+              </div>
+              <!-- rows injected by JS -->
+            </div>
+
+            <div class="flash-foot">
+              <div class="flash-opts">
+                <div class="opt mini-sel">
+                  <span data-i18n="o_size">Flash 大小</span>
+                  <div class="select-wrap" style="min-width:92px">
+                    <select id="flash-size">
+                      <option value="keep" selected data-i18n="keep">保持</option>
+                      <option value="1MB">1MB</option>
+                      <option value="2MB">2MB</option>
+                      <option value="4MB">4MB</option>
+                      <option value="8MB">8MB</option>
+                      <option value="16MB">16MB</option>
+                    </select>
+                  </div>
+                </div>
+                <label class="opt">
+                  <span class="switch"><input type="checkbox" id="opt-erase"><span class="sl"></span></span>
+                  <span data-i18n="o_erase">烧录前整片擦除</span>
+                </label>
+              </div>
+            </div>
+          </div>
+
+          <div class="flash-foot">
+            <div class="flash-opts">
+              <label class="opt">
+                <span class="switch"><input type="checkbox" id="opt-compress" checked><span class="sl"></span></span>
+                <span data-i18n="o_compress">压缩传输</span>
+              </label>
+            </div>
+          </div>
+
+          <div class="gw-panel" id="gw-panel">
+            <div class="gw-head">
+              <label class="opt">
+                <span class="switch"><input type="checkbox" id="opt-write-gw"><span class="sl"></span></span>
+                <span data-i18n="o_write_gw">烧录后写入 GatewayID</span>
+              </label>
+            </div>
+            <p class="gw-hint" data-i18n="gw_hint">经 debug 串口发送 auth / set gw（115200）。需设备固件已支持 CLI；建议同时烧录含 global_conf 的文件系统。</p>
+            <div class="gw-fields disabled" id="gw-fields">
+              <div class="field">
+                <label data-i18n="f_gw_id">GatewayID（16 位 hex）</label>
+                <input class="txt" id="gw-id" spellcheck="false" maxlength="16" placeholder="5a53012a00000288" autocomplete="off">
+              </div>
+              <div class="field">
+                <label data-i18n="f_gw_pass">设备登录密码</label>
+                <input class="txt" id="gw-pass" type="password" value="wifi!0804" autocomplete="off">
+              </div>
+            </div>
+          </div>
+
+          <div class="actions" style="margin-top:16px">
+            <button class="btn primary lg" id="btn-flash" style="flex:1" disabled>
+              <svg class="ic" viewBox="0 0 24 24" fill="currentColor"><path d="M13 2 4.5 13.5a1 1 0 0 0 .8 1.6H11l-1 6.9 8.5-11.4a1 1 0 0 0-.8-1.6H12l1-7Z"/></svg>
+              <span data-i18n="b_flash">开始烧录</span>
+            </button>
+            <button class="btn danger" id="btn-stop" disabled>
+              <span data-i18n="b_stop">中止</span>
+            </button>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- ============ RIGHT ============ -->
+    <div class="col">
+      <div class="card console-card">
+        <div class="card-h">
+          <div class="tabs">
+            <button class="tab on" data-tab="log"><span data-i18n="tab_log">日志</span></button>
+            <button class="tab" data-tab="monitor"><span data-i18n="tab_mon">串口监视器</span><span class="badge" id="mon-baud-badge">115200</span></button>
+          </div>
+          <div class="console-tools" id="log-tools">
+            <button class="itool" id="btn-copy" title="Copy">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15V5a2 2 0 0 1 2-2h10"/></svg>
+            </button>
+            <button class="itool" id="btn-clear" title="Clear">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 6h18M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2m2 0v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6"/></svg>
+            </button>
+          </div>
+          <div class="console-tools mono-hide" id="mon-tools">
+            <div class="select-wrap" style="min-width:104px">
+              <select id="mon-baud">
+                <option>9600</option><option>74880</option>
+                <option selected>115200</option><option>230400</option><option>460800</option><option>921600</option>
+              </select>
+            </div>
+            <button class="btn" id="btn-mon" style="padding:7px 13px;font-size:12px">
+              <span data-i18n="b_mon_start">连接</span>
+            </button>
+          </div>
+        </div>
+
+        <div class="term" id="log">
+          <div class="empty-state">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><path d="m7 8 4 4-4 4M13 16h4"/><rect x="2" y="3" width="20" height="18" rx="2"/></svg>
+            <span data-i18n="log_empty">操作日志将显示在这里</span>
+          </div>
+        </div>
+
+        <div class="term mono-hide" id="monitor">
+          <div class="empty-state">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M2 12h4l2-7 4 14 2-7h6"/></svg>
+            <span data-i18n="mon_empty">点击「连接」开始查看设备串口输出</span>
+          </div>
+        </div>
+
+        <div class="mon-input mono-hide" id="mon-input">
+          <input type="text" id="mon-send" placeholder="发送到设备… (回车)" spellcheck="false" disabled>
+        </div>
+
+        <div class="progress-wrap" id="progress" style="display:none">
+          <div class="progress-top">
+            <span class="pl"><span data-i18n="pg_label">进度</span><span class="stage" id="pg-stage"></span></span>
+            <span class="pr" id="pg-pct">0%</span>
+          </div>
+          <div class="pbar" id="pbar"><i></i></div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div class="foot-note">
+    <span data-i18n="foot">基于 Espressif esptool-js · 固件不会上传到任何服务器，全部在你的浏览器本地完成</span><br>
+    <span id="lib-status">esptool-js v0.5.7</span>
+  </div>
+
+</div>
+
+<script type="module" src="app.js"></script>
+</body>
+</html>

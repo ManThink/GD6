@@ -1,0 +1,58 @@
+# ESP32-S3-WROOM-1 (N8R8): Quad (QIO) flash + Octal PSRAM
+# WROOM-1 的 flash 是四线，必须显式关掉八线 flash，否则 bootloader 按 OPI 读四线 flash 会一直复位
+CONFIG_ESPTOOLPY_OCT_FLASH=n
+CONFIG_ESPTOOLPY_FLASHMODE_QIO=y
+CONFIG_ESPTOOLPY_FLASHFREQ_80M=y
+CONFIG_ESPTOOLPY_FLASHSIZE_8MB=y
+
+# PSRAM (Octal)
+CONFIG_SPIRAM=y
+CONFIG_SPIRAM_MODE_OCT=y
+CONFIG_SPIRAM_SPEED_80M=y
+
+# Custom partition table
+CONFIG_PARTITION_TABLE_CUSTOM=y
+CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions.csv"
+
+# PPP support for cellular 4G (esp_modem)
+CONFIG_LWIP_PPP_SUPPORT=y
+CONFIG_LWIP_PPP_PAP_SUPPORT=y
+CONFIG_LWIP_PPP_CHAP_SUPPORT=y
+
+# 4G UART 收发原始字节日志（调试）：让 esp_modem 在 uart-tx/uart-rx 两个 TAG 上
+# hexdump 所有串口收发数据。hexdump 走 ESP_LOG_DEBUG，需把编译期最大日志级别抬到
+# DEBUG，否则会被裁掉。运行期默认级别仍是 INFO（见 LOG_DEFAULT_LEVEL），cellular_4g.c
+# 只把 uart-tx/uart-rx 两个 TAG 单独设为 DEBUG，所以不会触发全局 DEBUG 刷屏。
+CONFIG_ESP_MODEM_ADD_DEBUG_LOGS=y
+CONFIG_LOG_MAXIMUM_LEVEL_DEBUG=y
+
+# W5500 SPI Ethernet
+CONFIG_ETH_USE_SPI_ETHERNET=y
+CONFIG_ETH_SPI_ETHERNET_W5500=y
+
+# SNTP: allow primary + 2 backup servers (ethernet_w5500_sntp_sync uses 3)
+CONFIG_LWIP_SNTP_MAX_SERVERS=3
+
+# Board GPIO pin assignments. These were previously only set via menuconfig and
+# lived solely in the per-board sdkconfig, so regenerating that file reset them
+# to their Kconfig defaults. Pin them here so they are the source of truth and
+# survive any sdkconfig regeneration.
+#
+# GPIO16 is now the LoRa+4G shared power-enable (CONFIG_PERIPH_POWER_EN_GPIO,
+# active low, cold power-cycled once at boot by src/periph_power.c). It is no
+# longer the cellular CTS line: the 4G UART runs 2-wire (cellular_4g.c hardcodes
+# cts_io_num=-1), so CONFIG_CELLULAR_UART_CTS_GPIO is set to -1 to free GPIO16
+# unambiguously and kill the old "POWER_EN fell back to GPIO16 / collided with
+# CTS" pin-map hazard.
+CONFIG_CELLULAR_UART_RTS_GPIO=8
+CONFIG_CELLULAR_UART_CTS_GPIO=-1
+CONFIG_CELLULAR_RESET_GPIO=42
+CONFIG_SX1302_PIN_POWER_EN=-1
+CONFIG_PERIPH_POWER_EN_GPIO=16
+
+# lwIP BSD socket pool. The IDF default (10) is over-subscribed once the MQTT
+# bridge is enabled: httpd (listen + control + up to max_open_sockets clients)
+# + pkt_fwd (2 UDP) + mqtt_bridge (2 loopback UDP + 1 broker TCP/TLS) easily
+# exceeds 10, and socket() then fails with ESP_ERR_ESP_TLS_CANNOT_CREATE_SOCKET
+# (0x8002) on the MQTT connection. 16 gives headroom for all concurrent users.
+CONFIG_LWIP_MAX_SOCKETS=16

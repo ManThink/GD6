@@ -1,0 +1,34 @@
+# HTTPS via Caddy's internal (self-signed) CA so WebSerial works over the LAN.
+#
+# Set FLASHER_HOST (in .env) to the server's LAN IP or hostname that browsers use.
+# Two reasons this matters:
+#   1. Caddy issues a self-signed cert for that exact IP/host (cleaner cert).
+#   2. Browsers connecting to an IP send NO TLS SNI, so without a default Caddy can't
+#      pick a cert and the handshake fails (ERR_SSL_PROTOCOL_ERROR). `default_sni`
+#      maps those SNI-less connections to our site so the handshake succeeds.
+#
+# You'll still see a one-time "untrusted CA" warning (self-signed) — proceed past it;
+# the page is a secure context, so navigator.serial (the flasher engine) works.
+{
+	admin off
+	default_sni {$FLASHER_HOST:localhost}
+}
+
+# A bare IP/hostname site makes Caddy serve HTTPS on 443 and auto-redirect 80 → 443.
+{$FLASHER_HOST:localhost} {
+	tls internal
+
+	# LoRaWAN 节点生产测试 web —— 路径前缀反代到 lorawan-webtest 容器（接入 flasher_default 网络）。
+	# 应用用相对路径加载脚本，故 /lorawan（无斜杠）需先 301 到 /lorawan/，浏览器才会带上前缀。
+	handle /lorawan {
+		redir * /lorawan/ permanent
+	}
+	handle_path /lorawan/* {
+		reverse_proxy lorawan-webtest:8080
+	}
+
+	# flasher 主站（其余全部路径）
+	handle {
+		reverse_proxy flasher:8000
+	}
+}

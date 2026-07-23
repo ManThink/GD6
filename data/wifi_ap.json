@@ -1,0 +1,14 @@
+{
+    "wifi_enabled": true,
+    "wifi_ap": {
+        "ssid": "LGW-Config",
+        "password": "lgw12345678",
+        "channel": 1,
+        "max_connections": 4
+    },
+    "wifi_sta": {
+        "enabled": false,
+        "ssid": "",
+        "password": ""
+    }
+}

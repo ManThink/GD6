@@ -1,0 +1,52 @@
+menu "4G Cellular (PPP)"
+
+config CELLULAR_UART_TX_GPIO
+    int "UART TX GPIO"
+    default 17
+    help
+        GPIO number for UART TX (ESP32 -> modem RX).
+
+config CELLULAR_UART_RX_GPIO
+    int "UART RX GPIO"
+    default 18
+    help
+        GPIO number for UART RX (modem TX -> ESP32).
+
+config CELLULAR_UART_RTS_GPIO
+    int "UART RTS GPIO"
+    default 19
+    help
+        GPIO number for UART RTS (HW flow control).
+
+config CELLULAR_UART_CTS_GPIO
+    int "UART CTS GPIO"
+    default 20
+    help
+        GPIO number for UART CTS (HW flow control).
+
+config CELLULAR_RESET_GPIO
+    int "RESET GPIO"
+    default 47
+    help
+        GPIO driving the modem hardware RESET pin (active low pulse).
+
+config CELLULAR_UART_BAUDRATE
+    int "Fixed modem UART baud rate"
+    default 115200
+    help
+        Fixed modem UART baud rate for this board.
+
+endmenu
+
+menu "Peripheral Power"
+
+config PERIPH_POWER_EN_GPIO
+    int "LoRa + 4G shared power-enable GPIO (active low)"
+    default 16
+    help
+        GPIO driving the shared active-low power-enable (load switch) for both
+        the SX1302/SX1250 LoRa front-end and the 4G modem. Pulsed once at boot
+        for a cold power-cycle (HIGH=off -> hold -> LOW=on), then held LOW for
+        the rest of runtime. Set to -1 to disable.
+
+endmenu

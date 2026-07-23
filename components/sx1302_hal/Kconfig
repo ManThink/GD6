@@ -1,0 +1,42 @@
+menu "SX1302 HAL"
+
+config SX1302_SPI_HOST
+    int "SPI host for SX1302 (2 = SPI2_HOST, 3 = SPI3_HOST)"
+    default 3
+    range 2 3
+    help
+        Choose which SPI host controller the SX1302 is connected to.
+        SPI2 is used by W5500 in this project, so SPI3 is recommended.
+
+config SX1302_PIN_SCLK
+    int "SPI SCLK GPIO"
+    default 4
+
+config SX1302_PIN_MOSI
+    int "SPI MOSI GPIO"
+    default 6
+
+config SX1302_PIN_MISO
+    int "SPI MISO GPIO"
+    default 5
+
+config SX1302_PIN_CS
+    int "SPI CS GPIO"
+    default 7
+
+config SX1302_PIN_RESET
+    int "SX1302 RESET GPIO (-1 to disable)"
+    default 15
+
+config SX1302_PIN_POWER_EN
+    int "SX1302 POWER_EN GPIO (-1 to disable)"
+    default 16
+
+config SX1302_SPI_FREQ_HZ
+    int "SPI clock frequency in Hz"
+    default 8000000
+    range 1000000 16000000
+    help
+        SX1302 HAL uses 8 MHz by default. Reduce to 2-4 MHz for long wiring or noisy boards.
+
+endmenu

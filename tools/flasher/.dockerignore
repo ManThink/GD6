@@ -1,0 +1,18 @@
+# Runtime data & secrets — never bake into the image (they live on the /data volume).
+users.json
+users.json.tmp
+firmware_store/
+
+# Tests & caches — not needed at runtime.
+test_*.py
+__pycache__/
+*.pyc
+
+# Deploy files — not needed inside the image.
+Dockerfile
+.dockerignore
+docker-compose.yml
+Caddyfile
+.env
+.env.example
+README.md

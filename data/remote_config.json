@@ -1,0 +1,18 @@
+{
+    "remote_config": {
+        "enabled": false,
+        "broker_uri": "",
+        "client_id": "",
+        "username": "",
+        "password": "",
+        "qos": 1,
+        "keepalive": 60,
+        "clean_session": true,
+        "tls": {
+            "use_bundle": true,
+            "client_auth": false
+        },
+        "topic_req": "",
+        "topic_resp": ""
+    }
+}

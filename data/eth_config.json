@@ -1,0 +1,11 @@
+{
+    "ethernet": {
+        "power_on": true,
+        "use_dhcp": true,
+        "static_ip": "192.168.1.50",
+        "static_netmask": "255.255.255.0",
+        "static_gateway": "192.168.1.1",
+        "static_dns_main": "223.5.5.5",
+        "static_dns_backup": "114.114.114.114"
+    }
+}

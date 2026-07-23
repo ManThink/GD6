@@ -1,0 +1,291 @@
+<!DOCTYPE html>
+<html lang="zh">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>固件管理后台 · Firmware Console</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Manrope:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;700&display=swap" rel="stylesheet">
+<style>
+:root{
+  --bg:#f4f5f4; --panel:#ffffff; --panel-2:#fbfcfb; --ink:#15181b; --ink-2:#4a5158;
+  --muted:#878f96; --faint:#aeb4b9; --line:#e7e9e7; --line-2:#eef0ee;
+  --accent:#00a878; --accent-ink:#067a59; --accent-bright:#00e5a0; --accent-soft:#e7f7f1; --accent-soft-2:#f0faf6;
+  --danger:#d4503c; --danger-soft:#fbeae6; --warn:#c98a16; --info:#2a6fdb; --info-soft:#e8f0fc;
+  --radius:11px; --radius-sm:8px;
+  --shadow:0 1px 2px rgba(20,24,28,.04), 0 6px 20px -12px rgba(20,24,28,.18);
+  --mono:'JetBrains Mono',ui-monospace,SFMono-Regular,Menlo,monospace;
+  --sans:'Manrope',system-ui,-apple-system,sans-serif;
+}
+*{box-sizing:border-box}
+html,body{margin:0;height:100%}
+body{background:var(--bg);color:var(--ink);font-family:var(--sans);font-size:14px;line-height:1.5;-webkit-font-smoothing:antialiased}
+button{font-family:inherit;cursor:pointer}
+input,select{font-family:inherit}
+::selection{background:var(--accent-soft);color:var(--accent-ink)}
+#app{max-width:1080px;margin:0 auto;padding:22px 26px 56px;min-height:100%}
+
+.topbar{display:flex;align-items:center;justify-content:space-between;gap:16px;padding:6px 2px 20px}
+.brand{display:flex;align-items:center;gap:13px}
+.brand .mark{width:38px;height:38px;border-radius:10px;flex:none;background:linear-gradient(150deg,#10221d,#1c2a26);display:grid;place-items:center;box-shadow:var(--shadow)}
+.brand .mark::before{content:"";width:13px;height:13px;border-radius:50%;background:var(--accent-bright);box-shadow:0 0 0 4px rgba(0,229,160,.18),0 0 14px rgba(0,229,160,.5)}
+.brand .titles{display:flex;flex-direction:column;line-height:1.15}
+.brand .t1{font-weight:800;font-size:16px;letter-spacing:-.01em}
+.brand .t2{font-family:var(--mono);font-size:11px;color:var(--muted)}
+.top-actions{display:flex;align-items:center;gap:10px}
+.navlink{display:inline-flex;align-items:center;gap:7px;text-decoration:none;padding:8px 14px;border-radius:999px;
+  background:var(--panel);border:1px solid var(--line);box-shadow:var(--shadow);color:var(--ink);font-size:12.5px;font-weight:700}
+.navlink:hover{border-color:var(--faint)}
+.navlink svg{width:14px;height:14px}
+.lang-toggle{display:flex;background:var(--panel);border:1px solid var(--line);border-radius:999px;padding:3px;box-shadow:var(--shadow)}
+.lang-toggle button{border:0;background:transparent;color:var(--muted);font-size:12px;font-weight:700;padding:5px 11px;border-radius:999px;transition:.2s}
+.lang-toggle button.on{background:var(--ink);color:#fff}
+
+.card{background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);box-shadow:var(--shadow);overflow:hidden;margin-bottom:18px}
+.card-h{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:14px 16px;border-bottom:1px solid var(--line-2)}
+.card-h .ht{display:flex;align-items:center;gap:9px;font-weight:700;font-size:13.5px}
+.card-h .ht .idx{font-family:var(--mono);font-size:11px;color:var(--accent-ink);background:var(--accent-soft);border-radius:5px;padding:2px 6px;font-weight:700}
+.card-h .hsub{font-family:var(--mono);font-size:11px;color:var(--faint)}
+.card-b{padding:16px}
+
+/* dropzone */
+/* backend address bar */
+.api-bar{display:flex;align-items:center;gap:10px;background:var(--panel-2);border:1px solid var(--line);border-radius:var(--radius-sm);padding:7px 9px;margin-bottom:14px}
+.api-bar .api-ic{width:26px;height:26px;display:grid;place-items:center;color:var(--muted);flex:none}
+.api-bar .api-ic svg{width:16px;height:16px}
+.api-bar input{flex:1;min-width:0;border:0;background:transparent;outline:none;font-family:var(--mono);font-size:12.5px;color:var(--ink)}
+.api-state{font-family:var(--mono);font-size:11px;font-weight:700;padding:4px 10px;border-radius:999px;white-space:nowrap;flex:none;display:flex;align-items:center;gap:6px}
+.api-state::before{content:"";width:7px;height:7px;border-radius:50%;background:var(--faint)}
+.api-state[data-state="ok"]{background:var(--accent-soft);color:var(--accent-ink)}
+.api-state[data-state="ok"]::before{background:var(--accent-bright)}
+.api-state[data-state="off"]{background:var(--danger-soft);color:var(--danger)}
+.api-state[data-state="off"]::before{background:var(--danger)}
+.api-state[data-state="checking"]{background:var(--line-2);color:var(--muted)}
+.dropzone{border:1.5px dashed var(--line);border-radius:var(--radius);background:var(--panel-2);
+  padding:34px 20px;display:flex;flex-direction:column;align-items:center;gap:10px;text-align:center;transition:.18s;cursor:pointer}
+.dropzone:hover{border-color:var(--accent);background:var(--accent-soft-2)}
+.dropzone.drag{border-color:var(--accent);background:var(--accent-soft);transform:scale(.997)}
+.dropzone .dz-ic{width:42px;height:42px;border-radius:12px;background:var(--accent-soft);color:var(--accent-ink);display:grid;place-items:center}
+.dropzone .dz-ic svg{width:22px;height:22px}
+.dropzone .dz-t{font-weight:700;font-size:14px}
+.dropzone .dz-t b{color:var(--accent-ink)}
+.dropzone .dz-h{font-family:var(--mono);font-size:11.5px;color:var(--faint)}
+
+/* staging */
+.stage{margin-top:16px;display:flex;flex-direction:column;gap:10px}
+.stage:empty{display:none}
+.stage-row{display:grid;grid-template-columns:1fr 150px 86px 34px;gap:10px;align-items:center;
+  background:var(--panel-2);border:1px solid var(--line);border-radius:var(--radius-sm);padding:9px 11px}
+.stage-row .nmwrap{display:flex;flex-direction:column;gap:2px;min-width:0}
+.stage-row input.nm{background:var(--panel);border:1px solid var(--line);border-radius:6px;padding:6px 9px;font-family:var(--mono);font-size:12.5px;color:var(--ink)}
+.stage-row input.nm:focus{outline:none;border-color:var(--accent);box-shadow:0 0 0 3px var(--accent-soft)}
+.stage-row .meta{font-family:var(--mono);font-size:10.5px;color:var(--faint)}
+.seg{display:flex;background:var(--panel);border:1px solid var(--line);border-radius:7px;padding:2px;gap:2px}
+.seg button{flex:1;border:0;background:transparent;color:var(--muted);font-size:11.5px;font-weight:700;padding:5px 6px;border-radius:5px;transition:.15s}
+.seg button.on{background:var(--accent);color:#04140f}
+.tysel-wrap{display:flex;min-width:0}
+.tysel{width:100%;background:var(--panel);border:1px solid var(--line);border-radius:7px;
+  padding:6px 8px;font-family:var(--sans);font-size:12px;font-weight:700;color:var(--ink-2);cursor:pointer}
+.tysel:focus{outline:none;border-color:var(--accent);box-shadow:0 0 0 3px var(--accent-soft)}
+.stage-row .sz{font-family:var(--mono);font-size:12px;color:var(--ink-2);text-align:right}
+.icon-btn{width:30px;height:30px;display:grid;place-items:center;border-radius:7px;border:1px solid var(--line);background:var(--panel);color:var(--muted);transition:.15s}
+.icon-btn:hover{color:var(--danger);border-color:var(--danger-soft);background:var(--danger-soft)}
+.icon-btn svg{width:15px;height:15px}
+.stage-foot{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-top:14px}
+.stage-foot .info{font-family:var(--mono);font-size:12px;color:var(--muted)}
+
+.btn{display:inline-flex;align-items:center;justify-content:center;gap:8px;border:1px solid var(--line);background:var(--panel);color:var(--ink);
+  border-radius:var(--radius-sm);padding:10px 16px;font-size:13px;font-weight:700;transition:.15s;white-space:nowrap}
+.btn:hover{border-color:var(--faint);background:var(--panel-2)}
+.btn:active{transform:translateY(1px)}
+.btn:disabled{opacity:.45;cursor:not-allowed}
+.btn.primary{background:var(--accent);border-color:var(--accent);color:#04140f}
+.btn.primary:hover{background:#00b884;border-color:#00b884}
+.btn.ghost{background:transparent}
+.btn svg{width:15px;height:15px}
+
+/* library table */
+.lib-head{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:4px}
+.searchbar{display:flex;align-items:center;gap:8px;background:var(--panel-2);border:1px solid var(--line);border-radius:8px;padding:7px 11px;min-width:220px}
+.searchbar svg{width:14px;height:14px;color:var(--muted);flex:none}
+.searchbar input{border:0;background:transparent;outline:none;font-size:13px;width:100%;color:var(--ink)}
+.ltable{width:100%;border-collapse:collapse}
+.ltable th{text-align:left;font-size:10.5px;font-weight:700;color:var(--muted);text-transform:uppercase;letter-spacing:.05em;padding:0 10px 10px;border-bottom:1px solid var(--line-2)}
+.ltable th.r,.ltable td.r{text-align:right}
+.ltable td{padding:13px 10px;border-bottom:1px solid var(--line-2);vertical-align:middle}
+.ltable tr:last-child td{border-bottom:0}
+.ltable tr:hover td{background:var(--panel-2)}
+.fname{display:flex;align-items:center;gap:10px;min-width:0}
+.fname .fic{width:30px;height:30px;border-radius:8px;display:grid;place-items:center;flex:none;font-family:var(--mono);font-size:10px;font-weight:700}
+.fic.app{background:var(--accent-soft);color:var(--accent-ink)}
+.fic.fs{background:var(--info-soft);color:var(--info)}
+.fic.full,.typebadge.full{background:#e7edf8;color:#315a8a}
+.fname .fn{font-family:var(--mono);font-size:13px;font-weight:500;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.typebadge{display:inline-flex;align-items:center;gap:6px;font-size:11.5px;font-weight:700;padding:3px 10px;border-radius:999px}
+.typebadge.app{background:var(--accent-soft);color:var(--accent-ink)}
+.typebadge.fs{background:var(--info-soft);color:var(--info)}
+.fic.bootloader,.typebadge.bootloader{background:#fbf1df;color:#9a6b10}
+.fic.partition,.typebadge.partition{background:#ece8fb;color:#6047b8}
+.fic.otadata,.typebadge.otadata{background:#e6f1ef;color:#2f7a68}
+.cell-mono{font-family:var(--mono);font-size:12.5px;color:var(--ink-2)}
+.cell-date{font-family:var(--mono);font-size:11.5px;color:var(--muted)}
+.row-actions{display:flex;gap:6px;justify-content:flex-end}
+.act{width:32px;height:32px;display:grid;place-items:center;border-radius:7px;border:1px solid var(--line);background:var(--panel);color:var(--ink-2);transition:.15s}
+.act:hover{border-color:var(--faint);color:var(--ink)}
+.act.del:hover{color:var(--danger);border-color:var(--danger-soft);background:var(--danger-soft)}
+.act svg{width:15px;height:15px}
+.empty-lib{padding:46px 20px;text-align:center;color:var(--faint);display:flex;flex-direction:column;align-items:center;gap:10px}
+.empty-lib svg{width:38px;height:38px;opacity:.5}
+.lib-foot{display:flex;align-items:center;gap:8px;padding:12px 16px;border-top:1px solid var(--line-2);background:var(--panel-2);font-family:var(--mono);font-size:11.5px;color:var(--muted)}
+.lib-foot .dot{width:4px;height:4px;border-radius:50%;background:var(--faint)}
+
+.toast{position:fixed;left:50%;bottom:26px;transform:translateX(-50%) translateY(20px);opacity:0;
+  background:var(--ink);color:#fff;padding:11px 18px;border-radius:10px;font-size:13px;font-weight:600;
+  box-shadow:0 10px 30px -8px rgba(0,0,0,.4);transition:.25s;pointer-events:none;z-index:50;display:flex;align-items:center;gap:9px}
+.toast.show{opacity:1;transform:translateX(-50%) translateY(0)}
+.toast .tic{width:8px;height:8px;border-radius:50%;background:var(--accent-bright)}
+.toast.err .tic{background:var(--danger)}
+
+.userbox{display:flex;align-items:center;gap:8px}
+.uchip{font-family:var(--mono);font-size:12px;font-weight:700;color:var(--ink-2);
+  background:var(--panel);border:1px solid var(--line);border-radius:999px;padding:6px 12px}
+.uchip .role{color:var(--accent-ink)}
+.utable{width:100%;border-collapse:collapse;margin-top:6px}
+.utable th,.utable td{text-align:left;padding:8px 10px;border-bottom:1px solid var(--line-2);font-size:13px}
+.utable th{font-size:11px;color:var(--muted);font-weight:700;text-transform:uppercase;letter-spacing:.04em}
+.urole{font-family:var(--mono);font-size:11px;font-weight:700;padding:3px 9px;border-radius:999px}
+.urole.admin{background:var(--accent-soft);color:var(--accent-ink)}
+.urole.operator{background:var(--info-soft);color:var(--info)}
+.uform{display:flex;flex-wrap:wrap;gap:8px;align-items:flex-end;margin-top:12px}
+.uform input,.uform select{border:1px solid var(--line);border-radius:7px;padding:7px 9px;font-size:13px;font-family:var(--sans)}
+.uform .uadd{border:0;border-radius:999px;background:var(--accent);color:#04140f;font-weight:800;padding:9px 18px;cursor:pointer;white-space:nowrap;align-self:flex-end}
+.uform .uadd:hover{filter:brightness(1.05)}
+.uact{border:0;background:transparent;color:var(--danger);cursor:pointer;font-weight:700;font-size:12.5px}
+.hidden{display:none !important}
+.foot-note{font-family:var(--mono);font-size:11px;color:var(--faint);text-align:center;margin-top:26px;line-height:1.7}
+</style>
+</head>
+<body>
+<div id="app">
+
+  <header class="topbar">
+    <div class="brand">
+      <div class="mark"></div>
+      <div class="titles">
+        <div class="t1" data-i18n="app_name">固件管理后台</div>
+        <div class="t2">Firmware &amp; Filesystem Image Console</div>
+      </div>
+    </div>
+    <div class="top-actions">
+      <a class="navlink" href="index.html">
+        <svg viewBox="0 0 24 24" fill="currentColor"><path d="M13 2 4.5 13.5a1 1 0 0 0 .8 1.6H11l-1 6.9 8.5-11.4a1 1 0 0 0-.8-1.6H12l1-7Z"/></svg>
+        <span data-i18n="nav_flash">烧录工具</span>
+      </a>
+      <div class="userbox" id="userbox" style="display:none">
+        <span class="uchip" id="uchip"></span>
+        <button class="navlink" id="btn-logout" type="button">登出</button>
+      </div>
+      <div class="lang-toggle" id="lang">
+        <button data-lang="zh" class="on">中</button>
+        <button data-lang="en">EN</button>
+      </div>
+    </div>
+  </header>
+
+  <!-- upload -->
+  <div class="card">
+    <div class="card-h">
+      <div class="ht"><span class="idx">↑</span><span data-i18n="c_upload">上传镜像</span></div>
+      <div class="hsub" data-i18n="u_sub">固件 / 文件系统 · .bin</div>
+    </div>
+    <div class="card-b">
+      <div class="api-bar">
+        <span class="api-ic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="4" width="18" height="7" rx="1.5"/><rect x="3" y="13" width="18" height="7" rx="1.5"/><path d="M7 7.5h.01M7 16.5h.01"/></svg></span>
+        <input id="api-base" data-i18n-ph="api_ph" placeholder="后端地址,如 http://192.168.1.10 (留空 = 与本页同源)" spellcheck="false">
+        <span class="api-state" id="api-state" data-state="checking">检测中…</span>
+      </div>
+      <div class="dropzone" id="dz">
+        <div class="dz-ic">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 16V4m0 0 4 4m-4-4-4 4M4 16v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2"/></svg>
+        </div>
+        <div class="dz-t" data-i18n="dz_t">拖拽 .bin 文件到此处,或 <b data-i18n="dz_browse">点击选择</b></div>
+        <div class="dz-h" data-i18n="dz_h">支持固件镜像与文件系统镜像 (SPIFFS / LittleFS / FatFS)</div>
+        <input type="file" id="file-input" accept=".bin,.img,.app,application/octet-stream" multiple hidden>
+      </div>
+
+      <div class="stage" id="stage"></div>
+
+      <div class="stage-foot hidden" id="stage-foot">
+        <span class="info" id="stage-info">—</span>
+        <div style="display:flex;gap:9px">
+          <button class="btn ghost" id="btn-clear-stage" data-i18n="b_clear">清空</button>
+          <button class="btn primary" id="btn-upload">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="m20 6-11 11-5-5"/></svg>
+            <span data-i18n="b_upload">保存到库</span>
+          </button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- library -->
+  <div class="card">
+    <div class="card-h">
+      <div class="ht"><span class="idx">≡</span><span data-i18n="c_lib">镜像库</span></div>
+      <div class="searchbar">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"/><path d="m21 21-4.3-4.3"/></svg>
+        <input type="text" id="search" data-i18n-ph="search_ph" placeholder="搜索文件名…" spellcheck="false">
+      </div>
+    </div>
+    <div id="lib-body">
+      <table class="ltable" id="ltable">
+        <thead>
+          <tr>
+            <th data-i18n="th_name">文件名</th>
+            <th data-i18n="th_type">类型</th>
+            <th class="r" data-i18n="th_size">大小</th>
+            <th data-i18n="th_date">修改时间</th>
+            <th class="r" data-i18n="th_act">操作</th>
+          </tr>
+        </thead>
+        <tbody id="lib-rows"></tbody>
+      </table>
+      <div class="empty-lib" id="empty-lib">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M3 7v10a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2V9a2 2 0 0 0-2-2h-7L9.6 4.6A2 2 0 0 0 8.2 4H5a2 2 0 0 0-2 2Z"/></svg>
+        <span data-i18n="empty">镜像库为空 — 拖拽 .bin 文件到上方开始</span>
+      </div>
+    </div>
+    <div class="lib-foot" id="lib-foot">
+      <span id="lib-count">0</span><span class="dot"></span><span id="lib-total">0 B</span><span class="dot"></span>
+      <span data-i18n="foot_store">本地浏览器存储 (IndexedDB) · 与烧录工具共享</span>
+    </div>
+  </div>
+
+      <div class="card" id="users-card" style="display:none">
+        <div class="card-h"><div class="ht"><span class="idx">U</span><span>用户管理</span></div></div>
+        <div class="card-b">
+          <table class="utable">
+            <thead><tr><th>用户名</th><th>角色</th><th>创建时间</th><th></th></tr></thead>
+            <tbody id="user-rows"></tbody>
+          </table>
+          <div class="uform">
+            <div><label style="font-size:11px;color:var(--muted)">用户名</label><br><input id="nu-name" autocomplete="off"></div>
+            <div><label style="font-size:11px;color:var(--muted)">密码</label><br><input id="nu-pass" type="password" autocomplete="new-password"></div>
+            <div><label style="font-size:11px;color:var(--muted)">角色</label><br>
+              <select id="nu-role"><option value="operator">operator</option><option value="admin">admin</option></select></div>
+            <button class="uadd" id="nu-add" type="button">新增用户</button>
+          </div>
+        </div>
+      </div>
+
+  <div class="foot-note">
+    <span data-i18n="foot">上传的镜像保存在浏览器本地,可被同源的烧录工具直接读取烧录 · 不经过任何服务器</span>
+  </div>
+</div>
+
+<div class="toast" id="toast"><span class="tic"></span><span id="toast-txt"></span></div>
+
+<script type="module" src="admin.js"></script>
+</body>
+</html>

@@ -1,0 +1,19 @@
+{
+    "mqtt_bridge": {
+        "enabled": false,
+        "broker_uri": "mqtt://thinklink.manthink.cn:1883",
+        "client_id": "",
+        "username": "",
+        "password": "",
+        "qos_up": 0,
+        "qos_dn": 0,
+        "keepalive": 60,
+        "clean_session": true,
+        "tls": {
+            "use_bundle": true,
+            "client_auth": false
+        },
+        "local_port_up": 1700,
+        "local_port_dn": 1701
+    }
+}

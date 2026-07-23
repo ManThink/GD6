@@ -1,0 +1,33 @@
+# flasher 部署：Caddy(自签 HTTPS) ──► server.py。浏览器经 https 访问，WebSerial 可用。
+# 用法：cd tools/flasher && docker compose up -d   →   打开 https://<服务器IP>
+services:
+  flasher:
+    build: .
+    image: esp-flasher:local
+    expose:
+      - "8000"               # 仅 compose 内网，供 caddy 反代；不对宿主直接发布
+    volumes:
+      - flasher-data:/data   # 固件库 + users.json 持久化（重建容器不丢）
+    restart: unless-stopped
+
+  caddy:
+    image: caddy:2-alpine
+    depends_on:
+      - flasher
+    environment:
+      # 服务器的局域网 IP / 主机名（浏览器访问用），取自 .env；缺省 localhost。
+      # 用 IP 访问必须设置它，否则证书地址不匹配（见 Caddyfile 说明）。
+      - FLASHER_HOST=${FLASHER_HOST:-localhost}
+    ports:
+      - "443:443"
+      - "80:80"              # http → https 跳转
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data     # 自签 CA / 证书（重建后不变，浏览器不必反复信任）
+      - caddy-config:/config
+    restart: unless-stopped
+
+volumes:
+  flasher-data:
+  caddy-data:
+  caddy-config:

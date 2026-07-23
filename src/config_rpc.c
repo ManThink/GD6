@@ -1,0 +1,1139 @@
+#include "config_rpc.h"
+
+#include <string.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <math.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#include <errno.h>
+
+#include "esp_log.h"
+#include "esp_system.h"
+#include "esp_netif.h"
+
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+
+#include "parson.h"
+
+#include "ethernet_w5500.h"
+#include "wifi_ap.h"
+#include "pkt_fwd.h"
+#include "cellular_4g.h"
+#include "net_route_mgr.h"
+#include "mqtt_bridge.h"
+#include "mqtt_bridge_config.h"
+#include "sx1302_selftest.h"
+#include "uplink_driver.h"
+
+static const char *TAG = "config_rpc";
+
+/* ---- helpers ---- */
+
+static inline bool json_has(JSON_Object *obj, const char *key) {
+    return obj && json_object_get_value(obj, key) != NULL;
+}
+
+static JSON_Value *parse_eth_config_with_backup(void)
+{
+    JSON_Value *root = json_parse_file("/spiffs/eth_config.json");
+    if (!root) {
+        root = json_parse_file("/spiffs/eth_config.json.bak");
+    }
+    return root;
+}
+
+/*
+ * SPIFFS 的 rename() 不覆盖现有目标，因此先把正式文件移到 .bak，再把
+ * 完整落盘的 .tmp 提升为正式文件。第二次 rename 失败时恢复旧文件。
+ */
+static JSON_Status json_serialize_to_file_checked(const JSON_Value *value, const char *filename)
+{
+    char *serialized = json_serialize_to_string(value);
+    if (!serialized) return JSONFailure;
+
+    size_t path_size = strlen(filename) + sizeof(".tmp");
+    char *tmp_path = malloc(path_size);
+    char *backup_path = malloc(path_size);
+    if (!tmp_path || !backup_path) {
+        free(tmp_path);
+        free(backup_path);
+        json_free_serialized_string(serialized);
+        return JSONFailure;
+    }
+    snprintf(tmp_path, path_size, "%s.tmp", filename);
+    snprintf(backup_path, path_size, "%s.bak", filename);
+
+    if (unlink(tmp_path) != 0 && errno != ENOENT) {
+        free(tmp_path);
+        free(backup_path);
+        json_free_serialized_string(serialized);
+        return JSONFailure;
+    }
+
+    struct stat st;
+    bool target_exists = false;
+    if (stat(filename, &st) == 0) {
+        target_exists = true;
+    } else if (errno != ENOENT) {
+        free(tmp_path);
+        free(backup_path);
+        json_free_serialized_string(serialized);
+        return JSONFailure;
+    }
+
+    if (target_exists) {
+        if (unlink(backup_path) != 0 && errno != ENOENT) {
+            free(tmp_path);
+            free(backup_path);
+            json_free_serialized_string(serialized);
+            return JSONFailure;
+        }
+    } else {
+        if (stat(backup_path, &st) == 0) {
+            if (rename(backup_path, filename) != 0) {
+                ESP_LOGE(TAG, "restore stale ethernet config failed: %s", strerror(errno));
+                free(tmp_path);
+                free(backup_path);
+                json_free_serialized_string(serialized);
+                return JSONFailure;
+            }
+        } else if (errno != ENOENT) {
+            free(tmp_path);
+            free(backup_path);
+            json_free_serialized_string(serialized);
+            return JSONFailure;
+        }
+    }
+
+    FILE *fp = fopen(tmp_path, "wb");
+    if (!fp) {
+        free(tmp_path);
+        free(backup_path);
+        json_free_serialized_string(serialized);
+        return JSONFailure;
+    }
+
+    size_t length = strlen(serialized);
+    bool write_failed = fwrite(serialized, 1, length, fp) != length;
+    bool flush_failed = !write_failed && fflush(fp) != 0;
+    bool sync_failed = !write_failed && !flush_failed && fsync(fileno(fp)) != 0;
+    bool close_failed = fclose(fp) != 0;
+    fp = NULL;
+
+    if (write_failed || flush_failed || sync_failed || close_failed) {
+        unlink(tmp_path);
+        free(tmp_path);
+        free(backup_path);
+        json_free_serialized_string(serialized);
+        return JSONFailure;
+    }
+
+    bool has_backup = false;
+    if (rename(filename, backup_path) == 0) {
+        has_backup = true;
+    } else if (errno != ENOENT) {
+        unlink(tmp_path);
+        free(tmp_path);
+        free(backup_path);
+        json_free_serialized_string(serialized);
+        return JSONFailure;
+    }
+
+    if (rename(tmp_path, filename) != 0) {
+        if (has_backup && rename(backup_path, filename) != 0) {
+            ESP_LOGE(TAG, "restore ethernet config failed: %s", strerror(errno));
+        }
+        unlink(tmp_path);
+        free(tmp_path);
+        free(backup_path);
+        json_free_serialized_string(serialized);
+        return JSONFailure;
+    }
+
+    if (has_backup && unlink(backup_path) != 0 && errno != ENOENT) {
+        ESP_LOGW(TAG, "remove ethernet config backup failed: %s", strerror(errno));
+    }
+
+    free(tmp_path);
+    free(backup_path);
+    json_free_serialized_string(serialized);
+    return JSONSuccess;
+}
+
+/* 序列化 body 到调用方可 free() 的堆串，释放 JSON_Value。成功 ESP_OK。 */
+static esp_err_t respond(char **resp, int *status, int code, JSON_Value *body)
+{
+    char *s = json_serialize_to_string(body);
+    json_value_free(body);
+    if (!s) { *resp = NULL; *status = 500; return ESP_FAIL; }
+    char *dup = strdup(s);
+    json_free_serialized_string(s);
+    if (!dup) { *resp = NULL; *status = 500; return ESP_FAIL; }
+    *resp = dup;
+    *status = code;
+    return ESP_OK;
+}
+
+static esp_err_t respond_err(char **resp, int *status, int code, const char *msg)
+{
+    JSON_Value *v = json_value_init_object();
+    if (!v) { *resp = NULL; *status = 500; return ESP_FAIL; }
+    json_object_set_string(json_value_get_object(v), "error", msg);
+    return respond(resp, status, code, v);
+}
+
+/* ---- pkt_fwd 后台重启（自 web_server.c 整体迁移）---- */
+
+/* 后台任务：停 packet forwarder，等待完全退出，复位 SX1302 后重启。 */
+static void pkt_fwd_restart_task(void *arg)
+{
+    (void)arg;
+    if (pkt_fwd_is_running()) {
+        pkt_fwd_stop();
+        if (pkt_fwd_wait_stopped(30000) != ESP_OK) {
+            ESP_LOGE(TAG, "pkt_fwd_restart: old task did not exit; aborting restart");
+            vTaskDelete(NULL);
+            return;
+        }
+    }
+    /* lgw_start() 前必须硬复位 SX1302/SX1250，否则无法重入 STANDBY_RC，
+     * lgw_start() 会以 "Failed to set SX1250_0 in STANDBY_RC mode" 失败。
+     * 开机 phase 5 也是用 sx1302_selftest() 复位后首启，这里镜像同款。 */
+    if (sx1302_selftest() != ESP_OK) {
+        ESP_LOGE(TAG, "pkt_fwd_restart: SX1302 reset/selftest failed; aborting restart");
+        vTaskDelete(NULL);
+        return;
+    }
+    if (pkt_fwd_start() != ESP_OK) {
+        ESP_LOGE(TAG, "pkt_fwd_restart: start failed");
+    }
+    vTaskDelete(NULL);
+}
+
+void config_rpc_schedule_pkt_fwd_restart(void)
+{
+    if (xTaskCreatePinnedToCore(pkt_fwd_restart_task, "pf_restart", 4096, NULL, 4, NULL, tskNO_AFFINITY) != pdPASS) {
+        ESP_LOGE(TAG, "failed to spawn pkt_fwd restart task");
+    }
+}
+
+static void reboot_task(void *arg)
+{
+    (void)arg;
+    /* 留足时间让 HTTP 响应 flush 出去，再冷重启。 */
+    vTaskDelay(pdMS_TO_TICKS(1500));
+    esp_restart();
+}
+
+void config_rpc_schedule_reboot(void)
+{
+    if (xTaskCreatePinnedToCore(reboot_task, "cfg_reboot", 2048, NULL, 4, NULL, tskNO_AFFINITY) != pdPASS) {
+        ESP_LOGE(TAG, "failed to spawn reboot task");
+    }
+}
+
+/* ---- restart ---- */
+
+esp_err_t config_rpc_restart(const char *type, char **resp, int *status, bool *reboot_after_send)
+{
+    if (reboot_after_send) *reboot_after_send = false;
+
+    if (type && strcmp(type, "lora") == 0) {
+        pkt_fwd_stop();
+        /* 工作线程在下一个 wait_ms 边界退出，慢 socket 下主循环最多 ~30 s。 */
+        if (pkt_fwd_wait_stopped(30000) != ESP_OK)
+            return respond_err(resp, status, 500, "old task did not exit in time");
+        /* 复位 SX1302 后再 start（见 pkt_fwd_restart_task）。 */
+        if (sx1302_selftest() != ESP_OK)
+            return respond_err(resp, status, 500, "SX1302 reset failed");
+        if (pkt_fwd_start() != ESP_OK)
+            return respond_err(resp, status, 500, "start failed");
+        JSON_Value *r = json_value_init_object();
+        json_object_set_boolean(json_value_get_object(r), "restarted", true);
+        return respond(resp, status, 200, r);
+    }
+    if (type && strcmp(type, "system") == 0) {
+        if (reboot_after_send) *reboot_after_send = true;
+        JSON_Value *r = json_value_init_object();
+        json_object_set_boolean(json_value_get_object(r), "restarting", true);
+        return respond(resp, status, 200, r);
+    }
+    return respond_err(resp, status, 400, "unknown type");
+}
+
+/* ===== ethernet ===== */
+
+static esp_err_t cr_eth_get(char **resp, int *status)
+{
+    JSON_Value *root = parse_eth_config_with_backup();
+    if (!root) {
+        root = json_value_init_object();
+        JSON_Object *o = json_value_get_object(root);
+        json_object_set_value(o, "ethernet", json_value_init_object());
+        JSON_Object *e = json_object_get_object(o, "ethernet");
+        json_object_set_boolean(e, "power_on", true);
+#if W5500_USE_STATIC_IP
+        json_object_set_boolean(e, "use_dhcp", false);
+        json_object_set_string(e, "static_ip", W5500_STATIC_IP);
+        json_object_set_string(e, "static_netmask", W5500_STATIC_NETMASK);
+        json_object_set_string(e, "static_gateway", W5500_STATIC_GATEWAY);
+        json_object_set_string(e, "static_dns_main", W5500_STATIC_DNS_MAIN);
+        json_object_set_string(e, "static_dns_backup", W5500_STATIC_DNS_BACKUP);
+#else
+        json_object_set_boolean(e, "use_dhcp", true);
+        json_object_set_string(e, "static_ip", "192.168.1.50");
+        json_object_set_string(e, "static_netmask", "255.255.255.0");
+        json_object_set_string(e, "static_gateway", "192.168.1.1");
+        json_object_set_string(e, "static_dns_main", "223.5.5.5");
+        json_object_set_string(e, "static_dns_backup", "114.114.114.114");
+#endif
+    }
+
+    JSON_Object *o = json_value_get_object(root);
+    JSON_Object *eth = o ? json_object_get_object(o, "ethernet") : NULL;
+    if (!eth) { json_value_free(root); return respond_err(resp, status, 500, "bad eth_config"); }
+
+    JSON_Value *res = json_value_init_object();
+    JSON_Object *robj = json_value_get_object(res);
+    json_object_set_boolean(robj, "is_dhcp", json_object_get_boolean(eth, "use_dhcp"));
+    json_object_set_string(robj, "static_ip", json_object_get_string(eth, "static_ip"));
+    json_object_set_string(robj, "static_netmask", json_object_get_string(eth, "static_netmask"));
+    json_object_set_string(robj, "static_gateway", json_object_get_string(eth, "static_gateway"));
+    json_object_set_string(robj, "static_dns_main", json_object_get_string(eth, "static_dns_main"));
+    json_object_set_string(robj, "static_dns_backup", json_object_get_string(eth, "static_dns_backup"));
+    JSON_Value *power_v = json_object_get_value(eth, "power_on");
+    bool power_on = true;
+    if (power_v && json_value_get_type(power_v) == JSONBoolean) {
+        power_on = json_object_get_boolean(eth, "power_on") != 0;
+    }
+    json_object_set_boolean(robj, "power_on", power_on);
+    json_value_free(root);
+    return respond(resp, status, 200, res);
+}
+
+static esp_err_t cr_eth_set(const char *body, char **resp, int *status)
+{
+    JSON_Value *in = json_parse_string(body);
+    if (!in) return respond_err(resp, status, 400, "Invalid JSON");
+    JSON_Object *j = json_value_get_object(in);
+
+    JSON_Value *out = json_value_init_object();
+    JSON_Object *o = json_value_get_object(out);
+    json_object_set_value(o, "ethernet", json_value_init_object());
+    JSON_Object *eth = json_object_get_object(o, "ethernet");
+
+    /* 保留旧值，用 incoming 覆盖 */
+    JSON_Value *cur = parse_eth_config_with_backup();
+    JSON_Object *cur_e = NULL;
+    if (cur) {
+        JSON_Object *cur_o = json_value_get_object(cur);
+        cur_e = cur_o ? json_object_get_object(cur_o, "ethernet") : NULL;
+    }
+
+    JSON_Value *incoming_power = json_object_get_value(j, "power_on");
+    if (incoming_power && json_value_get_type(incoming_power) != JSONBoolean) {
+        json_value_free(in);
+        if (cur) json_value_free(cur);
+        json_value_free(out);
+        return respond_err(resp, status, 400, "power_on must be boolean");
+    }
+
+    bool power_on = true;
+    if (cur_e) {
+        JSON_Value *stored_power = json_object_get_value(cur_e, "power_on");
+        if (stored_power && json_value_get_type(stored_power) == JSONBoolean) {
+            power_on = json_object_get_boolean(cur_e, "power_on") != 0;
+        }
+    }
+    if (incoming_power) power_on = json_object_get_boolean(j, "power_on") != 0;
+    json_object_set_boolean(eth, "power_on", power_on);
+
+    bool is_dhcp = json_has(j, "is_dhcp")
+        ? json_object_get_boolean(j, "is_dhcp")
+        : (cur_e ? json_object_get_boolean(cur_e, "use_dhcp") : true);
+
+    const char *val;
+    val = json_object_get_string(j, "static_ip");
+    if (!val && cur_e) val = json_object_get_string(cur_e, "static_ip");
+    json_object_set_string(eth, "static_ip", val ? val : "192.168.1.50");
+
+    val = json_object_get_string(j, "static_netmask");
+    if (!val && cur_e) val = json_object_get_string(cur_e, "static_netmask");
+    json_object_set_string(eth, "static_netmask", val ? val : "255.255.255.0");
+
+    val = json_object_get_string(j, "static_gateway");
+    if (!val && cur_e) val = json_object_get_string(cur_e, "static_gateway");
+    json_object_set_string(eth, "static_gateway", val ? val : "192.168.1.1");
+
+    val = json_object_get_string(j, "static_dns_main");
+    if (!val && cur_e) val = json_object_get_string(cur_e, "static_dns_main");
+    json_object_set_string(eth, "static_dns_main", val ? val : "223.5.5.5");
+
+    val = json_object_get_string(j, "static_dns_backup");
+    if (!val && cur_e) val = json_object_get_string(cur_e, "static_dns_backup");
+    json_object_set_string(eth, "static_dns_backup", val ? val : "114.114.114.114");
+
+    json_object_set_boolean(eth, "use_dhcp", is_dhcp);
+
+    JSON_Status wst = json_serialize_to_file_checked(out, "/spiffs/eth_config.json");
+    json_value_free(in);
+    if (cur) json_value_free(cur);
+    json_value_free(out);
+
+    if (wst != JSONSuccess) {
+        ESP_LOGE(TAG, "set ethernet: write failed");
+        JSON_Value *r = json_value_init_object();
+        JSON_Object *ro = json_value_get_object(r);
+        json_object_set_boolean(ro, "applied", false);
+        json_object_set_string(ro, "error", "write failed");
+        return respond(resp, status, 500, r);
+    }
+
+    esp_err_t power_err = ESP_OK;
+    if (power_on != ethernet_w5500_power_is_on()) {
+        if (!power_on) net_route_mgr_set_eth_netif(NULL);
+        power_err = ethernet_w5500_power_set(power_on);
+        net_route_mgr_set_eth_netif(
+            power_err == ESP_OK && power_on ? ethernet_w5500_get_netif() : NULL
+        );
+    }
+    if (power_err != ESP_OK) {
+        JSON_Value *failed = json_value_init_object();
+        JSON_Object *failed_o = json_value_get_object(failed);
+        json_object_set_boolean(failed_o, "applied", false);
+        json_object_set_boolean(failed_o, "power_on", power_on);
+        json_object_set_string(failed_o, "error", esp_err_to_name(power_err));
+        return respond(resp, status, 500, failed);
+    }
+
+    JSON_Value *ok = json_value_init_object();
+    JSON_Object *oko = json_value_get_object(ok);
+    json_object_set_boolean(oko, "applied", true);
+    json_object_set_boolean(oko, "power_on", power_on);
+    return respond(resp, status, 200, ok);
+}
+
+/* ===== wifi ===== */
+
+static esp_err_t cr_wifi_get(char **resp, int *status)
+{
+    char ssid[33] = {0};
+    uint8_t channel = 0, max_conn = 0;
+    wifi_ap_config_load(ssid, sizeof(ssid), NULL, 0, &channel, &max_conn);
+
+    JSON_Value *res = json_value_init_object();
+    JSON_Object *o = json_value_get_object(res);
+    json_object_set_boolean(o, "enabled", wifi_is_enabled());
+    json_object_set_string(o, "ssid", ssid);
+    json_object_set_number(o, "channel", (double)channel);
+    json_object_set_number(o, "max_connections", (double)max_conn);
+
+    JSON_Value *cfg = json_parse_file("/spiffs/wifi_ap.json");
+    bool has_pw = false;
+    if (cfg) {
+        JSON_Object *co = json_value_get_object(cfg);
+        JSON_Object *ap = co ? json_object_get_object(co, "wifi_ap") : NULL;
+        if (ap) {
+            const char *pw = json_object_get_string(ap, "password");
+            has_pw = (pw && pw[0] != '\0');
+        }
+        json_value_free(cfg);
+    }
+    json_object_set_boolean(o, "password_set", has_pw);
+
+    /* nested sta (uplink) */
+    JSON_Value *sta_v = json_value_init_object();
+    JSON_Object *sta_o = json_value_get_object(sta_v);
+    char sta_ssid[33] = {0};
+    bool sta_en = false;
+    wifi_sta_config_load(sta_ssid, sizeof(sta_ssid), NULL, 0, &sta_en);
+    json_object_set_boolean(sta_o, "enabled", sta_en);
+    json_object_set_string(sta_o, "ssid", sta_ssid);
+    bool sta_pw_set = false;
+    {
+        JSON_Value *cfg2 = json_parse_file("/spiffs/wifi_ap.json");
+        if (cfg2) {
+            JSON_Object *co = json_value_get_object(cfg2);
+            JSON_Object *st = co ? json_object_get_object(co, "wifi_sta") : NULL;
+            if (st) { const char *pw = json_object_get_string(st, "password"); sta_pw_set = (pw && pw[0] != '\0'); }
+            json_value_free(cfg2);
+        }
+    }
+    json_object_set_boolean(sta_o, "password_set", sta_pw_set);
+    json_object_set_value(o, "sta", sta_v);
+
+    return respond(resp, status, 200, res);
+}
+
+static esp_err_t cr_wifi_set(const char *body, char **resp, int *status)
+{
+    JSON_Value *in = json_parse_string(body);
+    if (!in) return respond_err(resp, status, 400, "Invalid JSON");
+    JSON_Object *j = json_value_get_object(in);
+
+    char ssid[33] = "LGW-Config";
+    char password[65] = "lgw12345678";
+    uint8_t channel = 1, max_conn = 4;
+    wifi_ap_config_load(ssid, sizeof(ssid), password, sizeof(password), &channel, &max_conn);
+
+    const char *s;
+    s = json_object_get_string(j, "ssid");
+    if (s && s[0]) strncpy(ssid, s, sizeof(ssid) - 1);
+    s = json_object_get_string(j, "password");
+    if (s && s[0]) strncpy(password, s, sizeof(password) - 1);
+    if (json_has(j, "channel"))         channel  = (uint8_t)json_object_get_number(j, "channel");
+    if (json_has(j, "max_connections")) max_conn = (uint8_t)json_object_get_number(j, "max_connections");
+
+    if (json_has(j, "enabled")) {
+        JSON_Value *ev = json_object_get_value(j, "enabled");
+        if (!ev || json_value_get_type(ev) != JSONBoolean) {
+            json_value_free(in);
+            JSON_Value *r = json_value_init_object();
+            JSON_Object *ro = json_value_get_object(r);
+            json_object_set_boolean(ro, "applied", false);
+            json_object_set_string(ro, "error", "enabled must be boolean");
+            return respond(resp, status, 400, r);
+        }
+        bool want = (json_object_get_boolean(j, "enabled") == 1);
+        esp_err_t werr = wifi_set_enabled(want, /*persist=*/true);
+        if (werr != ESP_OK) {
+            json_value_free(in);
+            ESP_LOGE(TAG, "set wifi: wifi_set_enabled -> %s", esp_err_to_name(werr));
+            JSON_Value *r = json_value_init_object();
+            JSON_Object *ro = json_value_get_object(r);
+            json_object_set_boolean(ro, "applied", false);
+            json_object_set_string(ro, "error", "wifi toggle failed");
+            return respond(resp, status, 500, r);
+        }
+    }
+
+    esp_err_t serr = wifi_ap_config_save(ssid, password, channel, max_conn);
+
+    JSON_Object *sta_in = json_object_get_object(j, "sta");
+    if (sta_in) {
+        bool sta_en = json_object_get_boolean(sta_in, "enabled") == 1;
+        const char *sta_ssid = json_object_get_string(sta_in, "ssid");
+        const char *sta_pw   = json_object_get_string(sta_in, "password");
+        wifi_sta_config_save(sta_ssid ? sta_ssid : "", sta_pw ? sta_pw : "", sta_en);
+    }
+
+    json_value_free(in);
+
+    if (serr != ESP_OK) {
+        ESP_LOGE(TAG, "set wifi: wifi_ap_config_save -> %s", esp_err_to_name(serr));
+        JSON_Value *r = json_value_init_object();
+        JSON_Object *ro = json_value_get_object(r);
+        json_object_set_boolean(ro, "applied", false);
+        json_object_set_string(ro, "error", "save failed");
+        return respond(resp, status, 500, r);
+    }
+
+    JSON_Value *ok = json_value_init_object();
+    json_object_set_boolean(json_value_get_object(ok), "applied", true);
+    return respond(resp, status, 200, ok);
+}
+
+/* ===== lora ===== */
+
+static esp_err_t cr_lora_get(char **resp, int *status)
+{
+    JSON_Value *gc = json_parse_file_with_comments("/spiffs/global_conf.json");
+    if (!gc) { ESP_LOGE(TAG, "get lora: parse global_conf.json failed"); return respond_err(resp, status, 500, "config parse failed"); }
+
+    JSON_Object *gco = json_value_get_object(gc);
+    JSON_Object *gw  = gco ? json_object_get_object(gco, "gateway_conf") : NULL;
+    JSON_Object *sx  = gco ? json_object_get_object(gco, "SX130x_conf")  : NULL;
+    if (!gw || !sx) { json_value_free(gc); return respond_err(resp, status, 500, "bad config shape"); }
+
+    JSON_Value *res = json_value_init_object();
+    JSON_Object *o  = json_value_get_object(res);
+
+    const char *gid = json_object_get_string(gw, "gateway_ID");
+    if (gid) json_object_set_string(o, "gateway_id", gid);
+    const char *srv = json_object_get_string(gw, "server_address");
+    if (srv) json_object_set_string(o, "server_address", srv);
+    const char *region = json_object_get_string(gw, "region");
+    json_object_set_string(o, "region", region ? region : "CN470");
+
+    static const char *num_keys[] = {
+        "serv_port_up", "serv_port_down", "keepalive_interval", "stat_interval", "push_timeout_ms",
+        "beacon_period", "beacon_freq_hz", "beacon_datarate", "beacon_bw_hz", "beacon_power", "beacon_infodesc",
+        NULL
+    };
+    for (int i = 0; num_keys[i]; i++) {
+        if (json_has(gw, num_keys[i]))
+            json_object_set_number(o, num_keys[i], json_object_get_number(gw, num_keys[i]));
+    }
+
+    JSON_Value *ls_v = json_object_get_value(sx, "chan_Lora_std");
+    if (ls_v) {
+        JSON_Value *ls_copy = json_value_deep_copy(ls_v);
+        if (ls_copy) json_object_set_value(o, "chan_Lora_std", ls_copy);
+    }
+
+    JSON_Object *r0 = json_object_get_object(sx, "radio_0");
+    JSON_Object *r1 = json_object_get_object(sx, "radio_1");
+    double r0_freq = r0 ? json_object_get_number(r0, "freq") : 0;
+    double r1_freq = r1 ? json_object_get_number(r1, "freq") : 0;
+
+    JSON_Value *freqs_v  = json_value_init_array();
+    JSON_Array *freqs    = json_value_get_array(freqs_v);
+    JSON_Value *radios_v = json_value_init_array();
+    JSON_Array *radios   = json_value_get_array(radios_v);
+    for (int i = 0; i < 8; i++) {
+        char key[24];
+        snprintf(key, sizeof(key), "chan_multiSF_%d", i);
+        JSON_Object *ch = json_object_get_object(sx, key);
+        JSON_Value *radio_v = ch ? json_object_get_value(ch, "radio") : NULL;
+        if (!radio_v || json_value_get_type(radio_v) != JSONNumber) {
+            goto lora_invalid_radio;
+        }
+        double radio_number = json_value_get_number(radio_v);
+        if (radio_number != 0 && radio_number != 1) {
+            goto lora_invalid_radio;
+        }
+        int radio = (int)radio_number;
+        double iff = json_object_get_number(ch, "if");
+        double f = (radio == 1 ? r1_freq : r0_freq) + iff;
+        json_array_append_number(freqs, f);
+        json_array_append_number(radios, radio);
+    }
+    json_object_set_value(o, "chan_freqs", freqs_v);
+    json_object_set_value(o, "chan_radios", radios_v);
+
+    const char *drv = json_object_get_string(gco, "uplink_driver");
+    json_object_set_string(o, "uplink_driver", drv ? drv : "pktfwd");
+
+    json_value_free(gc);
+    return respond(resp, status, 200, res);
+
+lora_invalid_radio:
+    json_value_free(radios_v);
+    json_value_free(freqs_v);
+    json_value_free(res);
+    json_value_free(gc);
+    return respond_err(resp, status, 500, "invalid chan_multiSF radio");
+}
+
+static esp_err_t cr_lora_set(const char *body, char **resp, int *status)
+{
+    JSON_Value *in = json_parse_string(body);
+    if (!in) return respond_err(resp, status, 400, "Invalid JSON");
+    JSON_Object *j = json_value_get_object(in);
+
+    JSON_Value *gc = json_parse_file_with_comments("/spiffs/global_conf.json");
+    if (!gc) { json_value_free(in); return respond_err(resp, status, 500, "config parse failed"); }
+    JSON_Object *gco = json_value_get_object(gc);
+    JSON_Object *gw  = gco ? json_object_get_object(gco, "gateway_conf") : NULL;
+    JSON_Object *sx  = gco ? json_object_get_object(gco, "SX130x_conf")  : NULL;
+    if (!gw || !sx) { json_value_free(gc); json_value_free(in); return respond_err(resp, status, 500, "bad config shape"); }
+
+    /* uplink_driver：捕获旧值（落盘前），校验并写入 gco 顶层。 */
+    char old_drv[16] = "pktfwd";
+    {
+        const char *od = json_object_get_string(gco, "uplink_driver");
+        if (od) { strncpy(old_drv, od, sizeof(old_drv) - 1); old_drv[sizeof(old_drv) - 1] = 0; }
+    }
+    bool driver_changed = false;
+    if (json_has(j, "uplink_driver")) {
+        const char *nd = json_object_get_string(j, "uplink_driver");
+        if (!nd || (strcmp(nd, "pktfwd") != 0 && strcmp(nd, "station") != 0)) {
+            json_value_free(gc); json_value_free(in);
+            return respond_err(resp, status, 400, "uplink_driver must be 'pktfwd' or 'station'");
+        }
+        json_object_set_string(gco, "uplink_driver", nd);
+        driver_changed = (strcmp(nd, old_drv) != 0);
+    }
+
+    if (json_has(j, "server_address"))
+        json_object_set_string(gw, "server_address", json_object_get_string(j, "server_address"));
+
+    static const char *num_keys[] = {
+        "serv_port_up", "serv_port_down", "keepalive_interval", "stat_interval", "push_timeout_ms",
+        "beacon_period", "beacon_freq_hz", "beacon_datarate", "beacon_bw_hz", "beacon_power", "beacon_infodesc",
+        NULL
+    };
+    for (int i = 0; num_keys[i]; i++) {
+        if (json_has(j, num_keys[i]))
+            json_object_set_number(gw, num_keys[i], json_object_get_number(j, num_keys[i]));
+    }
+
+    JSON_Object *ls_in = json_object_get_object(j, "chan_Lora_std");
+    if (ls_in) {
+        JSON_Object *ls = json_object_get_object(sx, "chan_Lora_std");
+        if (!ls) {
+            json_object_set_value(sx, "chan_Lora_std", json_value_init_object());
+            ls = json_object_get_object(sx, "chan_Lora_std");
+        }
+        if (json_has(ls_in, "enable"))        json_object_set_boolean(ls, "enable", json_object_get_boolean(ls_in, "enable"));
+        if (json_has(ls_in, "radio"))         json_object_set_number(ls, "radio", json_object_get_number(ls_in, "radio"));
+        if (json_has(ls_in, "if"))            json_object_set_number(ls, "if", json_object_get_number(ls_in, "if"));
+        if (json_has(ls_in, "bandwidth"))     json_object_set_number(ls, "bandwidth", json_object_get_number(ls_in, "bandwidth"));
+        if (json_has(ls_in, "spread_factor")) json_object_set_number(ls, "spread_factor", json_object_get_number(ls_in, "spread_factor"));
+    }
+
+    JSON_Array *cf = json_object_get_array(j, "chan_freqs");
+    if (cf) {
+        if (json_array_get_count(cf) != 8) {
+            json_value_free(gc); json_value_free(in);
+            return respond_err(resp, status, 400, "chan_freqs must have 8 elements");
+        }
+        double targets[8];
+        int    radios[8];
+        for (int i = 0; i < 8; i++) {
+            char key[24];
+            snprintf(key, sizeof(key), "chan_multiSF_%d", i);
+            JSON_Object *ch = json_object_get_object(sx, key);
+            if (!ch) { json_value_free(gc); json_value_free(in); return respond_err(resp, status, 500, "missing chan_multiSF"); }
+            radios[i]  = (int)json_object_get_number(ch, "radio");
+            targets[i] = json_array_get_number(cf, i);
+        }
+        double rfreq[2] = {0, 0};
+        bool   present[2] = {false, false};
+        double rmin[2], rmax[2];
+        for (int i = 0; i < 8; i++) {
+            int k = (radios[i] == 1) ? 1 : 0;
+            if (!present[k]) { rmin[k] = rmax[k] = targets[i]; present[k] = true; }
+            else {
+                if (targets[i] < rmin[k]) rmin[k] = targets[i];
+                if (targets[i] > rmax[k]) rmax[k] = targets[i];
+            }
+        }
+        for (int k = 0; k < 2; k++) {
+            if (!present[k]) {
+                JSON_Object *r = json_object_get_object(sx, k == 0 ? "radio_0" : "radio_1");
+                if (r) rfreq[k] = json_object_get_number(r, "freq");
+                continue;
+            }
+            if ((rmax[k] - rmin[k]) > 800000.0) {
+                json_value_free(gc); json_value_free(in);
+                return respond_err(resp, status, 400, "Channel span on a radio exceeds 800 kHz (radio IF window)");
+            }
+            double mid = (rmin[k] + rmax[k]) / 2.0;
+            double lo = rmax[k] - 400000.0;
+            double hi = rmin[k] + 400000.0;
+            double snapped   = floor(mid / 100000.0 + 0.5) * 100000.0;
+            double low_grid  = ceil (lo  / 100000.0) * 100000.0;
+            double high_grid = floor(hi  / 100000.0) * 100000.0;
+            if (low_grid > high_grid) {
+                json_value_free(gc); json_value_free(in);
+                return respond_err(resp, status, 400, "Channel layout has no valid 100 kHz-aligned radio center");
+            }
+            if (snapped < low_grid)  snapped = low_grid;
+            if (snapped > high_grid) snapped = high_grid;
+            rfreq[k] = snapped;
+        }
+        double ifs[8];
+        for (int i = 0; i < 8; i++) {
+            int k = (radios[i] == 1) ? 1 : 0;
+            ifs[i] = targets[i] - rfreq[k];
+            if (ifs[i] > 400000.0 || ifs[i] < -400000.0) {
+                json_value_free(gc); json_value_free(in);
+                return respond_err(resp, status, 400, "Channel IF offset exceeds +/-400 kHz hardware limit");
+            }
+        }
+        for (int k = 0; k < 2; k++) {
+            JSON_Object *r = json_object_get_object(sx, k == 0 ? "radio_0" : "radio_1");
+            if (r) json_object_set_number(r, "freq", rfreq[k]);
+        }
+        for (int i = 0; i < 8; i++) {
+            char key[24];
+            snprintf(key, sizeof(key), "chan_multiSF_%d", i);
+            JSON_Object *ch = json_object_get_object(sx, key);
+            if (ch) json_object_set_number(ch, "if", ifs[i]);
+        }
+    }
+
+    bool auto_restart = true;
+    if (json_has(j, "restart")) auto_restart = json_object_get_boolean(j, "restart");
+
+    JSON_Status st = json_serialize_to_file(gc, "/spiffs/global_conf.json");
+    json_value_free(gc);
+    json_value_free(in);
+    if (st != JSONSuccess) {
+        ESP_LOGE(TAG, "set lora: write global_conf.json failed");
+        return respond_err(resp, status, 500, "write failed");
+    }
+
+    JSON_Value *r = json_value_init_object();
+    JSON_Object *ro = json_value_get_object(r);
+    json_object_set_boolean(ro, "applied", true);
+
+    if (driver_changed) {
+        /* 切换上行驱动：一律冷重启（重载全部配置），绝不叠加 pkt_fwd 热重启
+         * （旧驱动若是 station，热重启会误启 pkt_fwd 撞 SX1302）。短路返回。 */
+        json_object_set_boolean(ro, "reboot_required", true);
+        config_rpc_schedule_reboot();
+        return respond(resp, status, 200, r);
+    }
+
+    /* driver 未变：沿用热重启，但以 pkt_fwd_is_running() 守卫——station 运行时
+     * pkt_fwd 未运行，不可被 /api/lora PUT 误启（撞 SX1302）。 */
+    if (auto_restart && pkt_fwd_is_running()) {
+        config_rpc_schedule_pkt_fwd_restart();
+        json_object_set_boolean(ro, "restart_scheduled", true);
+    } else {
+        json_object_set_boolean(ro, "restart_scheduled", false);
+        if (!pkt_fwd_is_running())
+            json_object_set_string(ro, "note", "pkt_fwd not running (station mode?) — change persisted");
+        else
+            json_object_set_string(ro, "note", "LoRa gateway restart required");
+    }
+    return respond(resp, status, 200, r);
+}
+
+/* ===== cellular ===== */
+
+static esp_err_t cr_cellular_get(char **resp, int *status)
+{
+    cell_config_t cfg;
+    cellular_config_load(&cfg);
+
+    JSON_Value  *res  = json_value_init_object();
+    JSON_Object *robj = json_value_get_object(res);
+    json_object_set_boolean(robj, "enabled",      cfg.enabled);
+    json_object_set_string (robj, "apn",          cfg.apn);
+    json_object_set_string (robj, "username",     cfg.username);
+    json_object_set_boolean(robj, "password_set", cfg.password[0] != '\0');
+    json_object_set_boolean(robj, "pin_set",      cfg.pin[0]      != '\0');
+    json_object_set_string (robj, "priority",     cfg.priority == CELL_PRIORITY_PRIMARY ? "primary" : "backup");
+    return respond(resp, status, 200, res);
+}
+
+static esp_err_t cr_cellular_set(const char *body, char **resp, int *status)
+{
+    JSON_Value *in = json_parse_string(body);
+    if (!in) return respond_err(resp, status, 400, "Invalid JSON");
+    JSON_Object *j = json_value_get_object(in);
+
+    cell_config_t cur;
+    cellular_config_load(&cur);
+    cell_config_t next = cur;
+
+    if (json_has(j, "enabled")) next.enabled = json_object_get_boolean(j, "enabled");
+    const char *s_;
+    if ((s_ = json_object_get_string(j, "apn")))      { next.apn[0]      = '\0'; strncpy(next.apn,      s_, sizeof(next.apn)      - 1); }
+    if ((s_ = json_object_get_string(j, "username"))) { next.username[0] = '\0'; strncpy(next.username, s_, sizeof(next.username) - 1); }
+    if ((s_ = json_object_get_string(j, "password")) && s_[0] != '\0') {
+        next.password[0] = '\0'; strncpy(next.password, s_, sizeof(next.password) - 1);
+    }
+    if ((s_ = json_object_get_string(j, "pin")) && s_[0] != '\0') {
+        next.pin[0] = '\0'; strncpy(next.pin, s_, sizeof(next.pin) - 1);
+    }
+    if ((s_ = json_object_get_string(j, "priority"))) {
+        next.priority = (strcmp(s_, "primary") == 0 || strcmp(s_, "4g") == 0) ? CELL_PRIORITY_PRIMARY : CELL_PRIORITY_BACKUP;
+    }
+
+    json_value_free(in);
+    if (cellular_config_save(&next) != ESP_OK)
+        return respond_err(resp, status, 500, "save failed");
+
+    /* 运行时副作用 */
+    net_route_mgr_set_priority(next.priority == CELL_PRIORITY_PRIMARY ? NET_LINK_4G : NET_LINK_ETH);
+
+    bool was_enabled = cur.enabled;
+    bool now_enabled = next.enabled;
+    bool apn_changed = (strcmp(cur.apn, next.apn) != 0);
+
+    if (was_enabled && !now_enabled) {
+        cellular_4g_deinit();
+    } else if (!was_enabled && now_enabled) {
+        cellular_4g_init();
+    } else if (now_enabled && apn_changed) {
+        cellular_4g_deinit();
+        cellular_4g_init();
+    }
+    net_route_mgr_set_netifs(ethernet_w5500_get_netif(), cellular_4g_get_netif());
+
+    JSON_Value *ok = json_value_init_object();
+    json_object_set_boolean(json_value_get_object(ok), "applied", true);
+    return respond(resp, status, 200, ok);
+}
+
+/* ===== mqtt_bridge ===== */
+
+static esp_err_t cr_mqtt_bridge_get(char **resp, int *status)
+{
+    mqtt_bridge_config_t cfg;
+    mqtt_bridge_config_load(&cfg);
+
+    struct stat stbuf;
+    bool ca_present   = (stat(MQTT_BRIDGE_CA_PATH,         &stbuf) == 0);
+    bool cert_present = (stat(MQTT_BRIDGE_CLIENT_CRT_PATH, &stbuf) == 0);
+    bool key_present  = (stat(MQTT_BRIDGE_CLIENT_KEY_PATH, &stbuf) == 0);
+
+    JSON_Value  *res  = json_value_init_object();
+    JSON_Object *o    = json_value_get_object(res);
+    json_object_set_boolean(o, "enabled",       cfg.enabled);
+    json_object_set_string (o, "broker_uri",    cfg.broker_uri);
+    json_object_set_string (o, "client_id",     cfg.client_id);
+    json_object_set_string (o, "username",      cfg.username);
+    json_object_set_boolean(o, "password_set",  cfg.password[0] != '\0');
+    json_object_set_number (o, "qos_up",        cfg.qos_up);
+    json_object_set_number (o, "qos_dn",        cfg.qos_dn);
+    json_object_set_number (o, "keepalive",     cfg.keepalive);
+    json_object_set_boolean(o, "clean_session", cfg.clean_session);
+
+    json_object_set_value(o, "tls", json_value_init_object());
+    JSON_Object *tls = json_object_get_object(o, "tls");
+    json_object_set_boolean(tls, "use_bundle",   cfg.tls.use_bundle);
+    json_object_set_boolean(tls, "client_auth",  cfg.tls.client_auth);
+    json_object_set_boolean(tls, "ca_present",   ca_present);
+    json_object_set_boolean(tls, "cert_present", cert_present);
+    json_object_set_boolean(tls, "key_present",  key_present);
+
+    json_object_set_number(o, "local_port_up", cfg.local_port_up);
+    json_object_set_number(o, "local_port_dn", cfg.local_port_dn);
+    return respond(resp, status, 200, res);
+}
+
+static esp_err_t cr_mqtt_bridge_set(const char *body, char **resp, int *status)
+{
+    JSON_Value *in = json_parse_string(body);
+    if (!in) return respond_err(resp, status, 400, "Invalid JSON");
+    JSON_Object *j = json_value_get_object(in);
+
+    mqtt_bridge_config_t cur;
+    mqtt_bridge_config_load(&cur);
+    mqtt_bridge_config_t next = cur;
+
+    const char *s_;
+    if (json_has(j, "enabled"))       next.enabled       = json_object_get_boolean(j, "enabled");
+    if (json_has(j, "clean_session")) next.clean_session = json_object_get_boolean(j, "clean_session");
+
+    if ((s_ = json_object_get_string(j, "broker_uri"))) { next.broker_uri[0] = '\0'; strncpy(next.broker_uri, s_, sizeof(next.broker_uri) - 1); }
+    if ((s_ = json_object_get_string(j, "client_id")))  { next.client_id[0]  = '\0'; strncpy(next.client_id,  s_, sizeof(next.client_id)  - 1); }
+    if ((s_ = json_object_get_string(j, "username")))   { next.username[0]   = '\0'; strncpy(next.username,   s_, sizeof(next.username)   - 1); }
+    if ((s_ = json_object_get_string(j, "password")) && s_[0] != '\0') {
+        next.password[0] = '\0'; strncpy(next.password, s_, sizeof(next.password) - 1);
+    }
+
+    JSON_Value *v_qu = json_object_get_value(j, "qos_up");
+    if (v_qu && json_value_get_type(v_qu) == JSONNumber) { int q = (int)json_object_get_number(j, "qos_up"); if (q == 0 || q == 1) next.qos_up = q; }
+    JSON_Value *v_qd = json_object_get_value(j, "qos_dn");
+    if (v_qd && json_value_get_type(v_qd) == JSONNumber) { int q = (int)json_object_get_number(j, "qos_dn"); if (q == 0 || q == 1) next.qos_dn = q; }
+    JSON_Value *v_ka = json_object_get_value(j, "keepalive");
+    if (v_ka && json_value_get_type(v_ka) == JSONNumber) { int k = (int)json_object_get_number(j, "keepalive"); if (k >= 5 && k <= 3600) next.keepalive = k; }
+
+    JSON_Object *tls = json_object_get_object(j, "tls");
+    if (tls) {
+        if (json_has(tls, "use_bundle"))  next.tls.use_bundle  = json_object_get_boolean(tls, "use_bundle");
+        if (json_has(tls, "client_auth")) next.tls.client_auth = json_object_get_boolean(tls, "client_auth");
+    }
+
+    JSON_Value *v_pu = json_object_get_value(j, "local_port_up");
+    if (v_pu && json_value_get_type(v_pu) == JSONNumber) { int p = (int)json_object_get_number(j, "local_port_up"); if (p > 0 && p < 65536) next.local_port_up = p; }
+    JSON_Value *v_pd = json_object_get_value(j, "local_port_dn");
+    if (v_pd && json_value_get_type(v_pd) == JSONNumber) { int p = (int)json_object_get_number(j, "local_port_dn"); if (p > 0 && p < 65536) next.local_port_dn = p; }
+
+    json_value_free(in);
+
+    if (mqtt_bridge_config_save(&next) != ESP_OK) {
+        ESP_LOGE(TAG, "set mqtt_bridge: save failed");
+        return respond_err(resp, status, 500, "save failed");
+    }
+
+    mqtt_bridge_apply_config();
+
+    bool need_pkt_fwd_restart =
+        (cur.enabled != next.enabled) ||
+        (cur.local_port_up != next.local_port_up) ||
+        (cur.local_port_dn != next.local_port_dn);
+
+    JSON_Value *r = json_value_init_object();
+    JSON_Object *ro = json_value_get_object(r);
+    json_object_set_boolean(ro, "applied", true);
+    if (need_pkt_fwd_restart && pkt_fwd_is_running()) {
+        config_rpc_schedule_pkt_fwd_restart();
+        json_object_set_boolean(ro, "pkt_fwd_restart", true);
+    } else {
+        json_object_set_boolean(ro, "pkt_fwd_restart", false);
+    }
+    return respond(resp, status, 200, r);
+}
+
+/* ===== station（BasicStation LNS/CUPS 凭据）===== */
+
+/* 文件存在且非空。 */
+static bool station_file_present(const char *path) {
+    struct stat st;
+    return stat(path, &st) == 0 && st.st_size > 0;
+}
+
+/* 读 uri 文件内容到 out（去尾空白）；不存在 → out[0]=0。 */
+static void station_read_uri(const char *path, char *out, size_t outsz) {
+    out[0] = 0;
+    FILE *f = fopen(path, "r");
+    if (!f) return;
+    size_t n = fread(out, 1, outsz - 1, f);
+    fclose(f);
+    out[n] = 0;
+    while (n && (out[n-1] == '\n' || out[n-1] == '\r' || out[n-1] == ' ' || out[n-1] == '\t'))
+        out[--n] = 0;
+}
+
+/* auth 派生（同 sys_cred 规则）。 */
+static const char *station_auth(bool trust, bool crt, bool key) {
+    if (!trust) return "none";
+    if (!crt && key) return "token";
+    if (!crt || !key) return "server";
+    return "cert";
+}
+
+/* 把一套（cat=tc/cups）状态写入响应对象 o。 */
+static void station_get_cat(JSON_Object *o, const char *cat) {
+    char uri_path[40], trust_path[40], crt_path[40], key_path[40], uri[256];
+    snprintf(uri_path,   sizeof(uri_path),   "/spiffs/%s.uri",   cat);
+    snprintf(trust_path, sizeof(trust_path), "/spiffs/%s.trust", cat);
+    snprintf(crt_path,   sizeof(crt_path),   "/spiffs/%s.crt",   cat);
+    snprintf(key_path,   sizeof(key_path),   "/spiffs/%s.key",   cat);
+    station_read_uri(uri_path, uri, sizeof(uri));
+    bool t = station_file_present(trust_path);
+    bool c = station_file_present(crt_path);
+    bool k = station_file_present(key_path);
+    JSON_Value *cv = json_value_init_object();
+    JSON_Object *co = json_value_get_object(cv);
+    json_object_set_string (co, "uri", uri);
+    json_object_set_boolean(co, "trust_set", t);
+    json_object_set_boolean(co, "crt_set",   c);
+    json_object_set_boolean(co, "key_set",   k);
+    json_object_set_string (co, "auth", station_auth(t, c, k));
+    json_object_set_value  (o, cat, cv);
+}
+
+static esp_err_t cr_station_get(char **resp, int *status) {
+    JSON_Value  *res = json_value_init_object();
+    JSON_Object *o   = json_value_get_object(res);
+    char cups_uri[256];
+    station_read_uri("/spiffs/cups.uri", cups_uri, sizeof(cups_uri));
+    json_object_set_string(o, "effective_mode", cups_uri[0] ? "cups" : "direct");
+    station_get_cat(o, "tc");
+    station_get_cat(o, "cups");
+    return respond(resp, status, 200, res);
+}
+
+/* 校验一套（cat 的 JSON 子对象 co，uri_scheme = "wss://"/"https://"）。
+ * 返回 NULL 通过，否则错误串（→400）。co 为 NULL（该套未提供）视为通过。 */
+static const char *station_validate_cat(JSON_Object *co, const char *uri_scheme) {
+    if (!co) return NULL;
+    const char *uri   = json_object_get_string(co, "uri");
+    const char *trust = json_object_get_string(co, "trust");
+    const char *crt   = json_object_get_string(co, "crt");
+    const char *key   = json_object_get_string(co, "key");
+    if (uri && uri[0] && strncmp(uri, uri_scheme, strlen(uri_scheme)) != 0)
+        return "uri scheme mismatch (need wss:// for tc, https:// for cups)";
+    const char *fields[4] = { uri, trust, crt, key };
+    for (int i = 0; i < 4; i++)
+        if (fields[i] && strlen(fields[i]) > 8192) return "credential field too large (>8KB)";
+    if (trust && trust[0] && !strstr(trust, "-----BEGIN")) return "trust must be PEM";
+    if (crt   && crt[0]   && !strstr(crt,   "-----BEGIN")) return "crt must be PEM";
+    return NULL;
+}
+
+/* 写一个凭据元素：content NULL（字段缺）→ 不变；空串 → 删；非空 → 写。返回 0/-1。 */
+static int station_write_elem(const char *cat, const char *ext, const char *content) {
+    if (content == NULL) return 0;
+    char path[40];
+    snprintf(path, sizeof(path), "/spiffs/%s.%s", cat, ext);
+    if (content[0] == '\0') { remove(path); return 0; }
+    FILE *f = fopen(path, "wb");
+    if (!f) return -1;
+    size_t len = strlen(content);
+    int ok = (fwrite(content, 1, len, f) == len);
+    if (fclose(f) != 0) ok = 0;
+    return ok ? 0 : -1;
+}
+
+/* 写一套（co 非 NULL）。返回 0/-1。
+ * 注：写循环非原子——若中途某元素写失败（罕见 SPIFFS I/O 错误），先前已写的元素
+ * 已落盘但返回 -1（调用方回 500）。校验已先于写全部完成故不会因非法输入半写；
+ * 真实写错误下用户重试即可。完整原子提交（tmp+rename）超出本阶段范围。 */
+static int station_write_cat(JSON_Object *co, const char *cat) {
+    if (!co) return 0;
+    const char *exts[4] = { "uri", "trust", "crt", "key" };
+    for (int i = 0; i < 4; i++) {
+        const char *v = json_object_get_string(co, exts[i]);
+        if (station_write_elem(cat, exts[i], v) != 0) return -1;
+    }
+    return 0;
+}
+
+static esp_err_t cr_station_set(const char *body, char **resp, int *status) {
+    JSON_Value *in = json_parse_string(body);
+    if (!in) return respond_err(resp, status, 400, "Invalid JSON");
+    JSON_Object *j = json_value_get_object(in);
+    JSON_Object *tc   = j ? json_object_get_object(j, "tc")   : NULL;
+    JSON_Object *cups = j ? json_object_get_object(j, "cups") : NULL;
+
+    /* 1) 校验全部（任一失败即 400，未落盘） */
+    const char *err = station_validate_cat(tc, "wss://");
+    if (!err) err = station_validate_cat(cups, "https://");
+    if (err) { json_value_free(in); return respond_err(resp, status, 400, err); }
+
+    /* 2) 写盘（失败 500） */
+    if (station_write_cat(tc, "tc") != 0 || station_write_cat(cups, "cups") != 0) {
+        json_value_free(in);
+        return respond_err(resp, status, 500, "write credential failed");
+    }
+    json_value_free(in);
+
+    /* 3) 响应：effective_mode（cups.uri 现状）+ 提示 */
+    char cups_uri[256];
+    station_read_uri("/spiffs/cups.uri", cups_uri, sizeof(cups_uri));
+    bool station_active = (uplink_driver_get() == UPLINK_STATION);
+    JSON_Value  *r  = json_value_init_object();
+    JSON_Object *ro = json_value_get_object(r);
+    json_object_set_boolean(ro, "applied", true);
+    json_object_set_string (ro, "effective_mode", cups_uri[0] ? "cups" : "direct");
+    json_object_set_string (ro, "note", station_active
+                            ? "restart station to apply"
+                            : "saved; applies when station becomes the active driver");
+    return respond(resp, status, 200, r);
+}
+
+/* ---- 分发器（域 case 由 Task 2–6 插入）---- */
+
+esp_err_t config_rpc_get(const char *domain, char **resp, int *status)
+{
+    if (!domain) return respond_err(resp, status, 400, "missing domain");
+    if (strcmp(domain, "ethernet") == 0) {
+        esp_err_t lock_err = ethernet_w5500_operation_begin();
+        if (lock_err != ESP_OK) {
+            return respond_err(resp, status, 500, "ethernet operation lock failed");
+        }
+        esp_err_t err = cr_eth_get(resp, status);
+        ethernet_w5500_operation_end();
+        return err;
+    }
+    if (strcmp(domain, "wifi") == 0) return cr_wifi_get(resp, status);
+    if (strcmp(domain, "lora") == 0) return cr_lora_get(resp, status);
+    if (strcmp(domain, "cellular") == 0) return cr_cellular_get(resp, status);
+    if (strcmp(domain, "mqtt_bridge") == 0) return cr_mqtt_bridge_get(resp, status);
+    if (strcmp(domain, "station") == 0) return cr_station_get(resp, status);
+    /* CONFIG_RPC_GET_CASES */
+    return respond_err(resp, status, 404, "unknown domain");
+}
+
+esp_err_t config_rpc_set(const char *domain, const char *body_json, char **resp, int *status)
+{
+    if (!domain) return respond_err(resp, status, 400, "missing domain");
+    if (!body_json) return respond_err(resp, status, 400, "missing body");
+    if (strcmp(domain, "ethernet") == 0) {
+        esp_err_t lock_err = ethernet_w5500_operation_begin();
+        if (lock_err != ESP_OK) {
+            return respond_err(resp, status, 500, "ethernet operation lock failed");
+        }
+        esp_err_t err = cr_eth_set(body_json, resp, status);
+        ethernet_w5500_operation_end();
+        return err;
+    }
+    if (strcmp(domain, "wifi") == 0) return cr_wifi_set(body_json, resp, status);
+    if (strcmp(domain, "lora") == 0) return cr_lora_set(body_json, resp, status);
+    if (strcmp(domain, "cellular") == 0) return cr_cellular_set(body_json, resp, status);
+    if (strcmp(domain, "mqtt_bridge") == 0) return cr_mqtt_bridge_set(body_json, resp, status);
+    if (strcmp(domain, "station") == 0) return cr_station_set(body_json, resp, status);
+    /* CONFIG_RPC_SET_CASES */
+    return respond_err(resp, status, 404, "unknown domain");
+}

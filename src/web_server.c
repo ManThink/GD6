@@ -1465,6 +1465,9 @@ static esp_err_t register_handler(httpd_handle_t hd, const char *uri,
 esp_err_t web_server_start(void)
 {
     httpd_config_t cfg = HTTPD_DEFAULT_CONFIG();
+    /* MQTT bridge 配置会在请求处理链中同步 stop/start；ESP-IDF 默认的
+     * 4096 字节栈无法容纳配置副本、JSON 处理和 MQTT client 初始化调用链。 */
+    cfg.stack_size       = 8192;
     cfg.max_uri_handlers = 40;
     cfg.uri_match_fn     = httpd_uri_match_wildcard;
     /* Keep httpd's default max_open_sockets (7); CONFIG_LWIP_MAX_SOCKETS=16

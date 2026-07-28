@@ -48,6 +48,7 @@ License: Revised BSD License, see LICENSE.TXT file include in the project
 #include <pthread.h>
 
 #include "esp_log.h"
+#include "esp_heap_caps.h"
 #include "esp_pthread.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
@@ -112,6 +113,11 @@ void pkt_fwd_force_unlock_all(void);
 #define STR(x)          STRINGIFY(x)
 
 #define RAND_RANGE(min, max) (rand() % (max + 1 - min) + min)
+#define LOG_PTHREAD_HEAP(name, rc) \
+    ESP_LOGE("pkt_fwd", "%s pthread create failed: rc=%d, internal_free=%u, largest=%u", \
+             (name), (rc), \
+             (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT), \
+             (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT))
 
 /* -------------------------------------------------------------------------- */
 /* --- PRIVATE CONSTANTS ---------------------------------------------------- */
@@ -1529,6 +1535,7 @@ int lora_pkt_fwd_main(void)
     int i; /* loop variable and temporary variable for return value */
     int x;
     int l, m;
+    int main_status = EXIT_SUCCESS;
 
     /* configuration file related */
     const char defaut_conf_fname[] = JSON_CONF_DEFAULT;
@@ -1541,6 +1548,12 @@ int lora_pkt_fwd_main(void)
     pthread_t thrid_valid;
     pthread_t thrid_jit;
     pthread_t thrid_ss;
+    bool thread_up_started = false;
+    bool thread_down_started = false;
+    bool thread_gps_started = false;
+    bool thread_valid_started = false;
+    bool thread_jit_started = false;
+    bool thread_ss_started = false;
 
     /* network socket creation */
     struct addrinfo hints;
@@ -1789,41 +1802,58 @@ int lora_pkt_fwd_main(void)
         printf("INFO: concentrator EUI: 0x%016" PRIx64 "\n", eui);
     }
 
-    /* ESP32 port: ESP-IDF's default pthread stack is 3 KB -- way too small for
-     * pkt_fwd worker threads that hold large JSON/UDP buffers on the stack.
-     * Bump the next-thread default to 12 KB before every pthread_create(). */
-    {
-        esp_pthread_cfg_t pcfg = esp_pthread_get_default_config();
-        pcfg.stack_size = 12 * 1024;
-        pcfg.inherit_cfg = true;
-        pcfg.thread_name = "pkt_fwd_th";
-        esp_pthread_set_cfg(&pcfg);
-    }
+    /* 按实际负载配置内部栈：downlink 的入口栈帧约 1.9 KB，需要最大余量；
+     * up/JIT 入口栈帧约 352 B。避免为所有线程统一预留同样的大栈。 */
+    esp_pthread_cfg_t pcfg = esp_pthread_get_default_config();
+    pcfg.inherit_cfg = true;
+    pcfg.thread_name = "pkt_fwd_th";
 
     /* spawn threads to manage upstream and downstream */
+    pcfg.stack_size = 6 * 1024;
+    esp_pthread_set_cfg(&pcfg);
     i = pthread_create(&thrid_up, NULL, thread_up, NULL);
     if (i != 0) {
         MSG("ERROR: [main] impossible to create upstream thread\n");
-        exit(EXIT_FAILURE);
+        LOG_PTHREAD_HEAP("upstream", i);
+        main_status = EXIT_FAILURE;
+        exit_sig = true;
+        goto cleanup_threads;
     }
+    thread_up_started = true;
+    pcfg.stack_size = 8 * 1024;
+    esp_pthread_set_cfg(&pcfg);
     i = pthread_create(&thrid_down, NULL, thread_down, NULL);
     if (i != 0) {
         MSG("ERROR: [main] impossible to create downstream thread\n");
-        exit(EXIT_FAILURE);
+        LOG_PTHREAD_HEAP("downstream", i);
+        main_status = EXIT_FAILURE;
+        exit_sig = true;
+        goto cleanup_threads;
     }
+    thread_down_started = true;
+    pcfg.stack_size = 4 * 1024;
+    esp_pthread_set_cfg(&pcfg);
     i = pthread_create(&thrid_jit, NULL, thread_jit, NULL);
     if (i != 0) {
         MSG("ERROR: [main] impossible to create JIT thread\n");
-        exit(EXIT_FAILURE);
+        LOG_PTHREAD_HEAP("JIT", i);
+        main_status = EXIT_FAILURE;
+        exit_sig = true;
+        goto cleanup_threads;
     }
+    thread_jit_started = true;
 
     /* spawn thread for background spectral scan */
     if (spectral_scan_params.enable == true) {
         i = pthread_create(&thrid_ss, NULL, thread_spectral_scan, NULL);
         if (i != 0) {
             MSG("ERROR: [main] impossible to create Spectral Scan thread\n");
-            exit(EXIT_FAILURE);
+            LOG_PTHREAD_HEAP("spectral scan", i);
+            main_status = EXIT_FAILURE;
+            exit_sig = true;
+            goto cleanup_threads;
         }
+        thread_ss_started = true;
     }
 
     /* spawn thread to manage GPS */
@@ -1831,13 +1861,21 @@ int lora_pkt_fwd_main(void)
         i = pthread_create(&thrid_gps, NULL, thread_gps, NULL);
         if (i != 0) {
             MSG("ERROR: [main] impossible to create GPS thread\n");
-            exit(EXIT_FAILURE);
+            LOG_PTHREAD_HEAP("GPS", i);
+            main_status = EXIT_FAILURE;
+            exit_sig = true;
+            goto cleanup_threads;
         }
+        thread_gps_started = true;
         i = pthread_create(&thrid_valid, NULL, thread_valid, NULL);
         if (i != 0) {
             MSG("ERROR: [main] impossible to create validation thread\n");
-            exit(EXIT_FAILURE);
+            LOG_PTHREAD_HEAP("validation", i);
+            main_status = EXIT_FAILURE;
+            exit_sig = true;
+            goto cleanup_threads;
         }
+        thread_valid_started = true;
     }
 
     /* ESP32 port: no POSIX signals -- exit_sig is driven externally by
@@ -2020,29 +2058,40 @@ int lora_pkt_fwd_main(void)
         pthread_mutex_unlock(&mx_stat_rep);
     }
 
-    /* wait for all threads with a COM with the concentrator board to finish (1 fetch cycle max) */
-    i = pthread_join(thrid_up, NULL);
-    if (i != 0) {
-        printf("ERROR: failed to join upstream thread with %d - %s\n", i, strerror(errno));
+cleanup_threads:
+    /* 只回收实际创建成功的线程，启动中途失败也能安全返回 wrapper 任务。 */
+    if (thread_up_started) {
+        i = pthread_join(thrid_up, NULL);
+        if (i != 0) {
+            printf("ERROR: failed to join upstream thread with %d - %s\n", i, strerror(errno));
+        }
     }
-    i = pthread_join(thrid_down, NULL);
-    if (i != 0) {
-        printf("ERROR: failed to join downstream thread with %d - %s\n", i, strerror(errno));
+    if (thread_down_started) {
+        i = pthread_join(thrid_down, NULL);
+        if (i != 0) {
+            printf("ERROR: failed to join downstream thread with %d - %s\n", i, strerror(errno));
+        }
     }
-    i = pthread_join(thrid_jit, NULL);
-    if (i != 0) {
-        printf("ERROR: failed to join JIT thread with %d - %s\n", i, strerror(errno));
+    if (thread_jit_started) {
+        i = pthread_join(thrid_jit, NULL);
+        if (i != 0) {
+            printf("ERROR: failed to join JIT thread with %d - %s\n", i, strerror(errno));
+        }
     }
-    if (spectral_scan_params.enable == true) {
+    if (thread_ss_started) {
         i = pthread_join(thrid_ss, NULL);
         if (i != 0) {
             printf("ERROR: failed to join Spectral Scan thread with %d - %s\n", i, strerror(errno));
         }
     }
-    if (gps_enabled == true) {
-        pthread_cancel(thrid_gps); /* don't wait for GPS thread, no access to concentrator board */
-        pthread_cancel(thrid_valid); /* don't wait for validation thread, no access to concentrator board */
+    if (thread_gps_started) {
+        pthread_cancel(thrid_gps);
+    }
+    if (thread_valid_started) {
+        pthread_cancel(thrid_valid);
+    }
 
+    if (gps_enabled == true) {
         i = lgw_gps_disable(gps_tty_fd);
         if (i == LGW_HAL_SUCCESS) {
             MSG("INFO: GPS closed successfully\n");
@@ -2070,7 +2119,7 @@ int lora_pkt_fwd_main(void)
     /* ESP32 port: no shell reset on shutdown. */
 
     MSG("INFO: Exiting packet forwarder program\n");
-    return 0;
+    return main_status;
 }
 
 /* -------------------------------------------------------------------------- */

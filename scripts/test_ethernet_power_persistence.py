@@ -155,6 +155,23 @@ class EthernetPowerPersistenceTest(unittest.TestCase):
         ):
             self.assertIn("parse_eth_config_with_backup()", function_body(source, name))
 
+    def test_静态IPv4字符串在释放JSON前完成解析(self):
+        body = function_body(self.driver, "ethernet_w5500_init")
+        static_block = body[body.index("if (!s_use_dhcp)"):]
+        release = static_block.index("json_value_free(ec)")
+        for expression in (
+            "ipaddr_addr(sip)",
+            "ipaddr_addr(sn)",
+            "ipaddr_addr(sgw)",
+            "ipaddr_addr(sdns1)",
+            "ipaddr_addr(sdns2)",
+        ):
+            self.assertLess(
+                static_block.index(expression),
+                release,
+                f"{expression} 使用了已经随 JSON 释放的字符串",
+            )
+
     def test_启动配置严格解析并通过幂等供电入口收敛(self):
         body = function_body(self.driver, "ethernet_w5500_start_from_config")
         self.assertIn("esp_err_t lock_err = ethernet_w5500_operation_begin();", body)

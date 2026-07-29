@@ -4,6 +4,9 @@
 Espressif 官方 `esptool-js`，在桌面浏览器里通过 USB 串口烧录连接到本机的 ESP32
 芯片（ESP32 / S2 / S3 / C3 / C6 / H2）。
 
+> ⚠️ 这是一个**产线 / 批量烧录工具**，用来烧录连在你电脑 USB 上的 ESP32 板子。
+> 它与本仓库网关固件的"网络 OTA 自升级"无关，**不会**烧进网关、不占 SPIFFS。
+
 ## 浏览器要求
 
 WebSerial 仅在**桌面版 Chrome / Edge / Opera** 中可用，且需：非隐私窗口、非内嵌
@@ -36,6 +39,20 @@ docker compose up -d             # 构建并启动 flasher + Caddy
 > Caddy 为该 IP/主机名签发自签证书，并通过 `default_sni` 兜住无 SNI 的连接。不设则默认
 > `localhost`，仅适合本机访问。
 
+- **为什么带 HTTPS（Caddy 自签证书）**：WebSerial（浏览器串口烧录）只在**安全上下文**
+  （`localhost` 或 HTTPS）可用。局域网用 `http://服务器IP` 访问时 WebSerial 会失效、**无法
+  烧录**，所以 compose 里用 Caddy 以自签证书终结 HTTPS 反代到 `server.py`。
+- 首次访问会有**浏览器证书告警**（自签证书所致），点「继续访问」即可——页面仍是安全上下文，
+  烧录正常。要消除告警：把 Caddy 的根 CA（`caddy-data` 卷内 `/data/caddy/pki/authorities/local/root.crt`）
+  导入客户端信任库，或在 `Caddyfile` 换成正式域名 + 证书。
+- **数据持久化**：固件库与账号（`users.json`）存于具名卷 `flasher-data`（容器内 `/data`），重建
+  容器不丢；首次启动自动创建默认管理员 **`admin` / `admin`**，请登录后立即改密。
+- **端口**：对外只发布 `443`（及 `80`→跳转）；`server.py` 仅在 compose 内网监听，不直接暴露。
+- 串口烧录在**浏览器侧**完成，容器**不需要** USB / 串口权限。
+- ⚠️ **请勿暴露到公网或不可信网络**——登录与传输的安全边界仅针对受信任的局域网。
+
+常用命令：`docker compose logs -f`（看日志）、`docker compose down`（停止，保留数据卷）、
+`docker compose down -v`（连数据卷一起删除）。
 
 ## 登录与账号
 
@@ -94,8 +111,47 @@ docker compose up -d             # 构建并启动 flasher + Caddy
 - 任一行的偏移地址都可手动改；改了 `partitions.csv` 的布局后，记得同步 `app.js` 里 `ROWS`
   的默认偏移。
 
+## 后端接口约定（server.py 已实现）
+
+| 操作 | 请求 | 返回 |
+|---|---|---|
+| 列表 | `GET /api/firmware` | `[{name,type,size,mtime}]` |
+| 下载 | `GET /api/firmware/<name>` | 原始 `.bin` 字节 |
+| 上传 | `POST /api/firmware` | multipart 表单：`file` / `name` / `type`(`full`/`app`/`fs`/`bootloader`/`partition`/`otadata`) |
+| 删除 | `DELETE /api/firmware/<name>` | — |
+| 登录 | `POST /api/login` | `{username,password}` → `{token,user,role,expires_in}` |
+| 当前用户 | `GET /api/me`（Bearer） | `{user,role}` |
+| 登出 | `POST /api/logout`（Bearer） | 204 |
+| 用户管理 | `GET/POST /api/users`、`PUT/DELETE /api/users/<name>`（admin） | — |
+
+> 上述 `/api/firmware` 各操作均需 `Authorization: Bearer <token>`；上传/删除需 admin 角色。
+
+镜像存放在 `tools/flasher/firmware_store/`（已 gitignore），每个镜像配一个
+`<name>.type` 边车文件记录类型。
+
+烧录工具也可通过 `?api=http://其它地址` 指向另一台实现了上述契约的服务器。
+
+## 烧录引擎
+
+`esptool-js@0.5.7` 已内置在 `vendor/esptool-js.bundle.js`，**离线可用**，无需联网。
 
 ## 连接不上设备时
 
 按住开发板 **BOOT** 键，再点一下 **EN/RST**，进入下载模式后重试。
 
+## 测试
+
+```powershell
+node --test tools/flasher/test_flash_plan.mjs tools/flasher/test_full_image_selection.mjs tools/flasher/test_full_mode_integration.mjs tools/flasher/test_image_types.mjs tools/flasher/test_reset.mjs tools/flasher/test_app_reset_integration.mjs
+node --check tools/flasher/app.js
+node --check tools/flasher/admin.js
+node --check tools/flasher/flash-plan.mjs
+node --check tools/flasher/full-image-selection.mjs
+node --check tools/flasher/image-types.mjs
+python -m unittest scripts.test_build_regions -v
+
+cd tools/flasher
+python -m unittest test_server test_auth -v
+```
+
+WebSerial 真机烧录需在桌面浏览器 + 实体 ESP32 上人工验收。

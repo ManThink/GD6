@@ -509,6 +509,9 @@ esp_err_t ethernet_w5500_init(void)
         const char *sdns1 = "223.5.5.5";
         const char *sdns2 = "114.114.114.114";
 #endif
+        esp_netif_ip_info_t ipinfo = {0};
+        uint32_t dns_main_addr;
+        uint32_t dns_backup_addr;
 
         JSON_Value *ec = json_parse_file("/spiffs/eth_config.json");
         if (ec) {
@@ -521,6 +524,14 @@ esp_err_t ethernet_w5500_init(void)
                 s = json_object_get_string(eth, "static_dns_main");            if (s) sdns1 = s;
                 s = json_object_get_string(eth, "static_dns_backup");          if (s) sdns2 = s;
             }
+        }
+
+        ipinfo.ip.addr      = ipaddr_addr(sip);
+        ipinfo.netmask.addr = ipaddr_addr(sn);
+        ipinfo.gw.addr      = ipaddr_addr(sgw);
+        dns_main_addr       = ipaddr_addr(sdns1);
+        dns_backup_addr     = ipaddr_addr(sdns2);
+        if (ec) {
             json_value_free(ec);
         }
 
@@ -529,10 +540,6 @@ esp_err_t ethernet_w5500_init(void)
             ESP_LOGE(TAG, "dhcpc_stop: %s", esp_err_to_name(err));
             goto fail;
         }
-        esp_netif_ip_info_t ipinfo = {0};
-        ipinfo.ip.addr      = ipaddr_addr(sip);
-        ipinfo.netmask.addr = ipaddr_addr(sn);
-        ipinfo.gw.addr      = ipaddr_addr(sgw);
         err = esp_netif_set_ip_info(s_eth_netif, &ipinfo);
         if (err != ESP_OK) {
             ESP_LOGE(TAG, "set_ip_info: %s", esp_err_to_name(err));
@@ -540,11 +547,12 @@ esp_err_t ethernet_w5500_init(void)
         }
         esp_netif_dns_info_t d = {0};
         d.ip.type = ESP_IPADDR_TYPE_V4;
-        d.ip.u_addr.ip4.addr = ipaddr_addr(sdns1);
+        d.ip.u_addr.ip4.addr = dns_main_addr;
         esp_netif_set_dns_info(s_eth_netif, ESP_NETIF_DNS_MAIN, &d);
-        d.ip.u_addr.ip4.addr = ipaddr_addr(sdns2);
+        d.ip.u_addr.ip4.addr = dns_backup_addr;
         esp_netif_set_dns_info(s_eth_netif, ESP_NETIF_DNS_BACKUP, &d);
-        ESP_LOGI(TAG, "Static IP configured: %s / %s / %s", sip, sn, sgw);
+        ESP_LOGI(TAG, "Static IP configured: " IPSTR " / " IPSTR " / " IPSTR,
+                 IP2STR(&ipinfo.ip), IP2STR(&ipinfo.netmask), IP2STR(&ipinfo.gw));
     } else {
         ESP_LOGI(TAG, "Using DHCP");
     }

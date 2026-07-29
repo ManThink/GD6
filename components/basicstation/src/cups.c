@@ -182,8 +182,17 @@ static void cups_ondone (tmr_t* tmr) {
 }
 
 
-static void cups_done (cups_t* cups, s1_t cstate) {
+/* 统一收口 CUPS 会话终态。只有完整走到 CUPS_DONE 才保留并提交本次更新；
+ * 超时、断连、拒绝、连接失败及主动释放都会放弃 pending 数据和临时文件。 */
+static void cups_set_terminal_state (cups_t* cups, s1_t cstate) {
+    if( cstate != CUPS_DONE )
+        sys_resetConfigUpdate();
     cups->cstate = cstate;
+}
+
+
+static void cups_done (cups_t* cups, s1_t cstate) {
+    cups_set_terminal_state(cups, cstate);
     http_free(&cups->hc);
     rt_yieldTo(&cups->timeout, cups_ondone);
     sys_inState(SYSIS_CUPS_DONE);
@@ -260,19 +269,26 @@ static void cups_update_info (conn_t* _conn, int ev) {
             if( status != 200 ) {
                 dbuf_t msg = http_statusText(&hdr);
                 LOG(MOD_CUP|VERBOSE, "Failed to retrieve TCURI from CUPS: (%d) %.*s", status, msg.bufsize, msg.buf);
-                cups->cstate = CUPS_ERR_REJECTED;
-                http_close(&cups->hc);
+                cups_done(cups, CUPS_ERR_REJECTED);
                 return;
             }
             if( cups_credset == SYS_CRED_REG )
                 sys_backupConfig(SYS_CRED_CUPS);
 
             // We expect both CUPS/TC URI segments to fit into HTTP buffer
+            if( body.bufsize < 2 ) {
+                LOG(MOD_CUP|ERROR, "格式错误的 CUPS 响应：URI 段超出可用数据范围（%u）", body.bufsize);
+                goto proto_err;
+            }
             u1_t cupsuri_len = body.buf[0];
+            if( 1 + cupsuri_len >= body.bufsize ) {
+                LOG(MOD_CUP|ERROR, "格式错误的 CUPS 响应：CUPS URI 长度（%u）超出可用数据范围（%u）", cupsuri_len, body.bufsize);
+                goto proto_err;
+            }
             u1_t tcuri_len = body.buf[1+cupsuri_len];
             body.pos = 2+cupsuri_len+tcuri_len;  // after both URI segments
-            if( body.bufsize < 2 || 1+body.pos > body.bufsize ) { // need one more byte for \0
-                LOG(MOD_CUP|ERROR, "Malformed CUPS response: URI segments lengths (%u) exceed available data (%u)", body.pos, body.bufsize);
+            if( 1+body.pos > body.bufsize ) { // need one more byte for \0
+                LOG(MOD_CUP|ERROR, "格式错误的 CUPS 响应：URI 段长度（%u）超出可用数据范围（%u）", body.pos, body.bufsize);
                 goto proto_err;
             }
             sys_resetConfigUpdate();
@@ -329,18 +345,24 @@ static void cups_update_info (conn_t* _conn, int ev) {
                     LOG(MOD_CUP|ERROR, "Segment %d length not allowed (must be <2GB): 0x%08x bytes", cstate-CUPS_FEED_CUPS_URI, segm_len);
                     goto proto_err;
                 }
+                if( (cstate == CUPS_FEED_CUPS_CRED || cstate == CUPS_FEED_TC_CRED) &&
+                    segm_len > SYS_CRED_MAX_BUNDLE_SIZE ) {
+                    LOG(MOD_CUP|ERROR, "凭据段过大（最大 %d 字节）：%d",
+                        SYS_CRED_MAX_BUNDLE_SIZE, segm_len);
+                    goto proto_err;
+                }
                 cups->segm_off = 0;
                 cups->segm_len = segm_len;
                 cups->temp_n = 4;
                 memset(&cups->temp, 0, sizeof(cups->temp));
                 if( cstate == CUPS_FEED_CUPS_CRED ) {
-                    sys_credStart(SYS_CRED_CUPS, segm_len);
-                    cups->uflags |= UPDATE_FLAG(CUPS_CRED);
+                    if( !sys_credStart(SYS_CRED_CUPS, segm_len) )
+                        goto proto_err;
                     LOG(MOD_CUP|INFO, "[Segment] CUPS Credentials (%d bytes)", segm_len);
                 }
                 else if( cstate == CUPS_FEED_TC_CRED ) {
-                    sys_credStart(SYS_CRED_TC, segm_len);
-                    cups->uflags |= UPDATE_FLAG(TC_CRED);
+                    if( !sys_credStart(SYS_CRED_TC, segm_len) )
+                        goto proto_err;
                     LOG(MOD_CUP|INFO, "[Segment] TC Credentials (%d bytes)", segm_len);
                 } else if( cstate == CUPS_FEED_SIGNATURE ) {
                     LOG(MOD_CUP|INFO, "[Segment] FW Signature (%d bytes)", segm_len);
@@ -362,11 +384,15 @@ static void cups_update_info (conn_t* _conn, int ev) {
         if( cups->segm_off >= segm_len ) {
             // Segment finished
             if( cstate == CUPS_FEED_CUPS_CRED ) {
-                sys_credComplete(SYS_CRED_CUPS, cups->segm_len);
+                if( !sys_credComplete(SYS_CRED_CUPS, cups->segm_len) )
+                    goto proto_err;
+                cups->uflags |= UPDATE_FLAG(CUPS_CRED);
                 LOG(MOD_CUP|INFO, "[Segment] CUPS Credentials update completed (%d bytes)", cups->segm_len);
             }
             else if( cstate == CUPS_FEED_TC_CRED ) {
-                sys_credComplete(SYS_CRED_TC, cups->segm_len);
+                if( !sys_credComplete(SYS_CRED_TC, cups->segm_len) )
+                    goto proto_err;
+                cups->uflags |= UPDATE_FLAG(TC_CRED);
                 LOG(MOD_CUP|INFO, "[Segment] TC Credentials update completed (%d bytes)", cups->segm_len);
             } else if( cstate == CUPS_FEED_SIGNATURE ) {
                 cups->uflags |= UPDATE_FLAG(SIGNATURE);
@@ -391,10 +417,12 @@ static void cups_update_info (conn_t* _conn, int ev) {
         int dlen = min(segm_len - segm_off, body.bufsize - body.pos);
         u1_t* data = (u1_t*)&body.buf[body.pos];
         if( cstate == CUPS_FEED_CUPS_CRED ) {
-            sys_credWrite(SYS_CRED_CUPS, data, segm_off, dlen);
+            if( !sys_credWrite(SYS_CRED_CUPS, data, segm_off, dlen) )
+                goto proto_err;
         }
         else if( cstate == CUPS_FEED_TC_CRED ) {
-            sys_credWrite(SYS_CRED_TC, data, segm_off, dlen);
+            if( !sys_credWrite(SYS_CRED_TC, data, segm_off, dlen) )
+                goto proto_err;
         }
         else if( cstate == CUPS_FEED_SIGNATURE ) {
             // CRC of signature comes just after length
@@ -446,7 +474,10 @@ void cups_free (cups_t* cups) {
     http_free(&cups->hc);
     rt_clrTimer(&cups->timeout);
     cstateLast = cups->cstate;
-    cups->cstate = CUPS_ERR_DEAD;
+    if( cups->cstate >= CUPS_INI && cups->cstate < CUPS_DONE )
+        cups_set_terminal_state(cups, CUPS_ERR_DEAD);
+    else
+        cups->cstate = CUPS_ERR_DEAD;
     if (cups->sig) {
         mbedtls_sha512_free(&cups->sig->sha);
         rt_free(cups->sig);

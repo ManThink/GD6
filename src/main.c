@@ -30,6 +30,7 @@
 #include "periph_power.h"
 #include "uplink_driver.h"
 #include "debug_cli.h"
+#include "json_memory.h"
 
 static const char *TAG = "main";
 
@@ -127,6 +128,9 @@ static void basicstation_run_task(void *arg)
 
 void app_main(void)
 {
+    /* 所有 Parson 对象优先进入 PSRAM，避免控制台 JSON 碎片化内部 DMA 堆。*/
+    json_memory_init();
+
     ESP_LOGI(TAG, "Starting ESP32-S3 LoRa Gateway");
 
     /* 启动即打印固件版本（来自 version.txt → app_desc）+ 构建时间，便于串口确认固件。 */

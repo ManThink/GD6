@@ -5,6 +5,8 @@
 #include "esp_event.h"
 #include "esp_netif.h"
 #include "esp_wifi.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
 #include "lwip/ip4_addr.h"
 
 static const char *TAG = "route_mgr";
@@ -15,6 +17,35 @@ static struct {
     esp_netif_t *ppp;
     esp_netif_t *sta;
 } s = { .primary = NET_LINK_ETH };
+
+static StaticSemaphore_t s_route_mutex_storage;
+static SemaphoreHandle_t s_route_mutex;
+static portMUX_TYPE s_route_mutex_init_lock = portMUX_INITIALIZER_UNLOCKED;
+
+static void ensure_route_mutex(void)
+{
+    portENTER_CRITICAL(&s_route_mutex_init_lock);
+    if (s_route_mutex == NULL)
+        s_route_mutex = xSemaphoreCreateMutexStatic(&s_route_mutex_storage);
+    SemaphoreHandle_t mutex = s_route_mutex;
+    portEXIT_CRITICAL(&s_route_mutex_init_lock);
+    configASSERT(mutex != NULL);
+}
+
+static void route_lock(void)
+{
+    ensure_route_mutex();
+    BaseType_t taken = xSemaphoreTake(s_route_mutex, portMAX_DELAY);
+    configASSERT(taken == pdTRUE);
+    (void)taken;
+}
+
+static void route_unlock(void)
+{
+    BaseType_t given = xSemaphoreGive(s_route_mutex);
+    configASSERT(given == pdTRUE);
+    (void)given;
+}
 
 static bool netif_has_ip(esp_netif_t *nif)
 {
@@ -30,47 +61,7 @@ static void on_ip_event(void *arg, esp_event_base_t base, int32_t id, void *data
     net_route_mgr_reevaluate();
 }
 
-esp_err_t net_route_mgr_init(void)
-{
-    esp_event_handler_register(IP_EVENT, IP_EVENT_ETH_GOT_IP,  on_ip_event, NULL);
-    esp_event_handler_register(IP_EVENT, IP_EVENT_ETH_LOST_IP, on_ip_event, NULL);
-    esp_event_handler_register(IP_EVENT, IP_EVENT_STA_GOT_IP,  on_ip_event, NULL);
-    esp_event_handler_register(WIFI_EVENT, WIFI_EVENT_STA_DISCONNECTED, on_ip_event, NULL);
-    return ESP_OK;
-}
-
-void net_route_mgr_set_netifs(esp_netif_t *eth, esp_netif_t *ppp)
-{
-    s.eth = eth;
-    s.ppp = ppp;
-    net_route_mgr_reevaluate();
-}
-
-void net_route_mgr_set_eth_netif(esp_netif_t *eth)
-{
-    s.eth = eth;
-    net_route_mgr_reevaluate();
-}
-
-void net_route_mgr_set_ppp_netif(esp_netif_t *ppp)
-{
-    s.ppp = ppp;
-    net_route_mgr_reevaluate();
-}
-
-void net_route_mgr_set_sta_netif(esp_netif_t *sta)
-{
-    s.sta = sta;
-    net_route_mgr_reevaluate();
-}
-
-void net_route_mgr_set_priority(net_link_t primary)
-{
-    s.primary = primary;
-    net_route_mgr_reevaluate();
-}
-
-void net_route_mgr_reevaluate(void)
+static void reevaluate_locked(void)
 {
     bool eth_up = netif_has_ip(s.eth);
     bool sta_up = netif_has_ip(s.sta);
@@ -98,7 +89,69 @@ void net_route_mgr_reevaluate(void)
     }
 }
 
+esp_err_t net_route_mgr_init(void)
+{
+    ensure_route_mutex();
+    esp_event_handler_register(IP_EVENT, IP_EVENT_ETH_GOT_IP,  on_ip_event, NULL);
+    esp_event_handler_register(IP_EVENT, IP_EVENT_ETH_LOST_IP, on_ip_event, NULL);
+    esp_event_handler_register(IP_EVENT, IP_EVENT_STA_GOT_IP,  on_ip_event, NULL);
+    esp_event_handler_register(WIFI_EVENT, WIFI_EVENT_STA_DISCONNECTED, on_ip_event, NULL);
+    return ESP_OK;
+}
+
+void net_route_mgr_set_netifs(esp_netif_t *eth, esp_netif_t *ppp)
+{
+    route_lock();
+    s.eth = eth;
+    s.ppp = ppp;
+    reevaluate_locked();
+    route_unlock();
+}
+
+void net_route_mgr_set_eth_netif(esp_netif_t *eth)
+{
+    route_lock();
+    s.eth = eth;
+    reevaluate_locked();
+    route_unlock();
+}
+
+void net_route_mgr_set_ppp_netif(esp_netif_t *ppp)
+{
+    route_lock();
+    s.ppp = ppp;
+    reevaluate_locked();
+    route_unlock();
+}
+
+void net_route_mgr_set_sta_netif(esp_netif_t *sta)
+{
+    route_lock();
+    s.sta = sta;
+    reevaluate_locked();
+    route_unlock();
+}
+
+void net_route_mgr_set_priority(net_link_t primary)
+{
+    route_lock();
+    s.primary = primary;
+    reevaluate_locked();
+    route_unlock();
+}
+
+void net_route_mgr_reevaluate(void)
+{
+    route_lock();
+    reevaluate_locked();
+    route_unlock();
+}
+
 bool net_route_mgr_has_uplink(void)
 {
-    return netif_has_ip(s.eth) || netif_has_ip(s.sta) || netif_has_ip(s.ppp);
+    route_lock();
+    bool has_uplink =
+        netif_has_ip(s.eth) || netif_has_ip(s.sta) || netif_has_ip(s.ppp);
+    route_unlock();
+    return has_uplink;
 }

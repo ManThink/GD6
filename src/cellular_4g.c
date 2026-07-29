@@ -36,8 +36,82 @@ static struct {
     esp_modem_dce_t    *dce;
     TaskHandle_t        sup_task;
     bool                running;
+    bool                stop_in_progress;
+    esp_event_handler_instance_t got_ip_handler;
+    esp_event_handler_instance_t lost_ip_handler;
     bool                cmux_active;   /* true if modem entered CMUX so AT is reachable while PPP runs */
 } s = {0};
+
+static StaticSemaphore_t s_lifecycle_mutex_storage;
+static SemaphoreHandle_t s_lifecycle_mutex;
+static StaticSemaphore_t s_netif_mutex_storage;
+static SemaphoreHandle_t s_netif_mutex;
+static portMUX_TYPE s_lifecycle_mutex_init_lock = portMUX_INITIALIZER_UNLOCKED;
+
+static void ensure_lifecycle_mutex(void)
+{
+    portENTER_CRITICAL(&s_lifecycle_mutex_init_lock);
+    if (s_lifecycle_mutex == NULL) {
+        s_lifecycle_mutex =
+            xSemaphoreCreateMutexStatic(&s_lifecycle_mutex_storage);
+    }
+    if (s_netif_mutex == NULL) {
+        s_netif_mutex =
+            xSemaphoreCreateMutexStatic(&s_netif_mutex_storage);
+    }
+    SemaphoreHandle_t lifecycle_mutex = s_lifecycle_mutex;
+    SemaphoreHandle_t netif_mutex = s_netif_mutex;
+    portEXIT_CRITICAL(&s_lifecycle_mutex_init_lock);
+    configASSERT(lifecycle_mutex != NULL);
+    configASSERT(netif_mutex != NULL);
+}
+
+static void lifecycle_lock(void)
+{
+    ensure_lifecycle_mutex();
+    BaseType_t taken = xSemaphoreTake(s_lifecycle_mutex, portMAX_DELAY);
+    configASSERT(taken == pdTRUE);
+    (void)taken;
+}
+
+static void lifecycle_unlock(void)
+{
+    BaseType_t given = xSemaphoreGive(s_lifecycle_mutex);
+    configASSERT(given == pdTRUE);
+    (void)given;
+}
+
+/* 调用者必须持有 lifecycle mutex。supervisor 在完成全部资源清理后会
+ * 自挂起；只有确认任务已经稳定挂起，才能删除句柄并放行下一生命周期。 */
+static bool reap_exited_supervisor_locked(void)
+{
+    if (s.sup_task == NULL)
+        return true;
+    if (s.events == NULL ||
+        !(xEventGroupGetBits(s.events) & CELL_TASK_EXITED) ||
+        eTaskGetState(s.sup_task) != eSuspended)
+        return false;
+
+    TaskHandle_t exited_task = s.sup_task;
+    vTaskDelete(exited_task);
+    s.sup_task = NULL;
+    return true;
+}
+
+static void netif_lock(void)
+{
+    ensure_lifecycle_mutex();
+    BaseType_t taken = xSemaphoreTake(s_netif_mutex, portMAX_DELAY);
+    configASSERT(taken == pdTRUE);
+    (void)taken;
+}
+
+static void netif_unlock(void)
+{
+    BaseType_t given = xSemaphoreGive(s_netif_mutex);
+    configASSERT(given == pdTRUE);
+    (void)given;
+}
 
 /* --------------------------------------------------------------------------
  * Config load / save
@@ -150,7 +224,13 @@ bool cellular_4g_is_connected(void)
     return v;
 }
 
-esp_netif_t *cellular_4g_get_netif(void) { return s.ppp_netif; }
+esp_netif_t *cellular_4g_get_netif(void)
+{
+    netif_lock();
+    esp_netif_t *ppp_netif = s.ppp_netif;
+    netif_unlock();
+    return ppp_netif;
+}
 
 /* --------------------------------------------------------------------------
  * Reset sequence (RESET pulse only; PWRKEY is wired for auto power-on)
@@ -186,10 +266,18 @@ static void reset_modem(void)
 
 static void on_ip_event(void *arg, esp_event_base_t base, int32_t id, void *data)
 {
-    if (base != IP_EVENT) return;
+    (void)arg;
+    if (base != IP_EVENT || data == NULL) return;
+
+    ip_event_got_ip_t *ev = (ip_event_got_ip_t *)data;
+    netif_lock();
+    if (ev->esp_netif == NULL || ev->esp_netif != s.ppp_netif) {
+        ESP_LOGW(TAG, "忽略非当前 PPP 实例的 IP 事件：%ld", (long)id);
+        netif_unlock();
+        return;
+    }
 
     if (id == IP_EVENT_PPP_GOT_IP) {
-        ip_event_got_ip_t *ev = (ip_event_got_ip_t *)data;
         status_lock();
         s.status.ppp_connected = true;
         memcpy(&s.status.ip_info, &ev->ip_info, sizeof(s.status.ip_info));
@@ -198,7 +286,7 @@ static void on_ip_event(void *arg, esp_event_base_t base, int32_t id, void *data
         xEventGroupSetBits(s.events, CELL_GOT_IP_BIT);
         /* Register our ppp_netif with the route mgr; main.c could not do this
          * earlier because the netif is created inside the supervisor task. */
-        net_route_mgr_set_ppp_netif(s.ppp_netif);
+        net_route_mgr_set_ppp_netif(ev->esp_netif);
     } else if (id == IP_EVENT_PPP_LOST_IP) {
         status_lock();
         s.status.ppp_connected = false;
@@ -208,6 +296,32 @@ static void on_ip_event(void *arg, esp_event_base_t base, int32_t id, void *data
         xEventGroupSetBits(s.events, CELL_LOST_IP_BIT);
         net_route_mgr_reevaluate();
     }
+    netif_unlock();
+}
+
+static esp_err_t register_ip_handlers(void)
+{
+    /* 两个 handler 与模块同生命周期，永久保留且各自最多注册一次。
+     * 停机安全由活动 ppp_netif 过滤保证，避免触发 ESP-IDF deferred
+     * unregister 在低内存失败后无法恢复的节点状态。 */
+    esp_err_t err;
+    if (s.got_ip_handler == NULL) {
+        err = esp_event_handler_instance_register(
+            IP_EVENT, IP_EVENT_PPP_GOT_IP, on_ip_event, NULL,
+            &s.got_ip_handler);
+        if (err != ESP_OK)
+            return err;
+    }
+
+    if (s.lost_ip_handler == NULL) {
+        err = esp_event_handler_instance_register(
+            IP_EVENT, IP_EVENT_PPP_LOST_IP, on_ip_event, NULL,
+            &s.lost_ip_handler);
+        if (err != ESP_OK)
+            return err;
+    }
+
+    return ESP_OK;
 }
 
 /* --------------------------------------------------------------------------
@@ -368,15 +482,20 @@ static esp_err_t bringup_modem(void)
     esp_modem_dce_config_t dce_cfg = ESP_MODEM_DCE_DEFAULT_CONFIG(s.config.apn);
 
     esp_netif_config_t netif_cfg = ESP_NETIF_DEFAULT_PPP();
-    s.ppp_netif = esp_netif_new(&netif_cfg);
-    if (!s.ppp_netif) { ESP_LOGE(TAG, "esp_netif_new(PPP) failed"); return ESP_FAIL; }
+    esp_netif_t *ppp_netif = esp_netif_new(&netif_cfg);
+    if (!ppp_netif) { ESP_LOGE(TAG, "esp_netif_new(PPP) failed"); return ESP_FAIL; }
 
-    s.dce = esp_modem_new_dev(ESP_MODEM_DCE_SIM7600, &dte_cfg, &dce_cfg, s.ppp_netif);
-    if (!s.dce) {
+    esp_modem_dce_t *dce =
+        esp_modem_new_dev(ESP_MODEM_DCE_SIM7600, &dte_cfg, &dce_cfg, ppp_netif);
+    if (!dce) {
         ESP_LOGE(TAG, "esp_modem_new_dev failed");
-        esp_netif_destroy(s.ppp_netif); s.ppp_netif = NULL;
+        esp_netif_destroy(ppp_netif);
         return ESP_FAIL;
     }
+    s.dce = dce;
+    netif_lock();
+    s.ppp_netif = ppp_netif;
+    netif_unlock();
 
     /* Sync (AT echo loop). Retry a few times since modem may still be booting. */
     esp_err_t sync_err = ESP_FAIL;
@@ -468,9 +587,14 @@ static esp_err_t bringup_modem(void)
 
 static void teardown_modem(bool clear_detection_status)
 {
-    /* Pull our netif out of the route manager first so reevaluate doesn't
-     * dereference a destroyed handle. */
+    /* 一进入 teardown 就把活动 netif 转移到局部所有权，并在同一把 mutex
+     * 内撤销路由发布；旧事件只能看到 NULL，不能把即将销毁的句柄重新发布。 */
+    esp_netif_t *ppp_netif = NULL;
+    netif_lock();
+    ppp_netif = s.ppp_netif;
+    s.ppp_netif = NULL;
     net_route_mgr_set_ppp_netif(NULL);
+    netif_unlock();
 
     if (s.dce) {
         ESP_LOGD(TAG, "AT >> switch to COMMAND mode (teardown)");
@@ -479,10 +603,8 @@ static void teardown_modem(bool clear_detection_status)
         esp_modem_destroy(s.dce);
         s.dce = NULL;
     }
-    if (s.ppp_netif) {
-        esp_netif_destroy(s.ppp_netif);
-        s.ppp_netif = NULL;
-    }
+    if (ppp_netif)
+        esp_netif_destroy(ppp_netif);
     status_lock();
     s.status.ppp_connected = false;
     if (clear_detection_status) {
@@ -544,9 +666,14 @@ static void supervisor_task(void *arg)
     }
 out:
     teardown_modem(true);
-    s.sup_task = NULL;
+    lifecycle_lock();
     if (s.events) xEventGroupSetBits(s.events, CELL_TASK_EXITED);
-    vTaskDelete(NULL);
+    lifecycle_unlock();
+    /* 保留任务句柄并停在稳定状态，等待 deinit 或后续 init 在生命周期锁内
+     * 回收。这样发布完成状态与放行下一代之间形成真正的 join。 */
+    for (;;) {
+        vTaskSuspend(NULL);
+    }
 }
 
 /* --------------------------------------------------------------------------
@@ -555,14 +682,31 @@ out:
 
 esp_err_t cellular_4g_init(void)
 {
-    if (s.running) return ESP_OK;
+    lifecycle_lock();
+    if (s.stop_in_progress) {
+        ESP_LOGW(TAG, "4G supervisor 正在停止");
+        lifecycle_unlock();
+        return ESP_ERR_INVALID_STATE;
+    }
+    if (s.running) {
+        lifecycle_unlock();
+        return ESP_OK;
+    }
+    (void)reap_exited_supervisor_locked();
+    if (s.sup_task != NULL) {
+        ESP_LOGW(TAG, "前一个 supervisor 仍在退出");
+        lifecycle_unlock();
+        return ESP_ERR_INVALID_STATE;
+    }
 
     if (cellular_config_load(&s.config) != ESP_OK) {
-        ESP_LOGE(TAG, "config load failed");
+        ESP_LOGE(TAG, "加载 4G 配置失败");
+        lifecycle_unlock();
         return ESP_FAIL;
     }
     if (!s.config.enabled) {
-        ESP_LOGI(TAG, "4G disabled in config; skipping bring-up");
+        ESP_LOGI(TAG, "配置已禁用 4G，跳过启动");
+        lifecycle_unlock();
         return ESP_OK;
     }
 
@@ -576,12 +720,20 @@ esp_err_t cellular_4g_init(void)
 
     if (!s.status_mtx) s.status_mtx = xSemaphoreCreateMutex();
     if (!s.events)     s.events     = xEventGroupCreate();
-    if (!s.status_mtx || !s.events) return ESP_ERR_NO_MEM;
+    if (!s.status_mtx || !s.events) {
+        lifecycle_unlock();
+        return ESP_ERR_NO_MEM;
+    }
     /* Clear any stale stop / exit bits from a previous lifecycle */
     xEventGroupClearBits(s.events, CELL_STOP_BIT | CELL_TASK_EXITED | CELL_LOST_IP_BIT | CELL_GOT_IP_BIT);
 
-    esp_event_handler_register(IP_EVENT, IP_EVENT_PPP_GOT_IP,  on_ip_event, NULL);
-    esp_event_handler_register(IP_EVENT, IP_EVENT_PPP_LOST_IP, on_ip_event, NULL);
+    esp_err_t handler_err = register_ip_handlers();
+    if (handler_err != ESP_OK) {
+        ESP_LOGE(TAG, "IP 事件处理器注册失败：%s",
+                 esp_err_to_name(handler_err));
+        lifecycle_unlock();
+        return handler_err;
+    }
 
     /* Push priority to route mgr so reboot honors stored config. */
     net_route_mgr_set_priority(s.config.priority == CELL_PRIORITY_PRIMARY ? NET_LINK_4G : NET_LINK_ETH);
@@ -590,33 +742,66 @@ esp_err_t cellular_4g_init(void)
     BaseType_t ok = xTaskCreatePinnedToCore(supervisor_task, "cell_sup", 6144, NULL, 5, &s.sup_task, tskNO_AFFINITY);
     if (ok != pdPASS) {
         s.running = false;
-        ESP_LOGE(TAG, "failed to start supervisor task");
+        ESP_LOGE(TAG, "创建 4G supervisor 任务失败");
+        lifecycle_unlock();
         return ESP_FAIL;
     }
+    lifecycle_unlock();
     return ESP_OK;
 }
 
 esp_err_t cellular_4g_deinit(void)
 {
-    if (!s.running) return ESP_OK;
+    esp_err_t result = ESP_OK;
+    lifecycle_lock();
+    if (s.stop_in_progress) {
+        ESP_LOGW(TAG, "4G supervisor 已在停止");
+        lifecycle_unlock();
+        return ESP_ERR_INVALID_STATE;
+    }
+    if (!s.running && s.sup_task == NULL) {
+        lifecycle_unlock();
+        return ESP_OK;
+    }
+    s.stop_in_progress = true;
     s.running = false;
     if (s.events) xEventGroupSetBits(s.events, CELL_STOP_BIT);
+    TaskHandle_t sup_task = s.sup_task;
+    EventGroupHandle_t events = s.events;
+    lifecycle_unlock();
 
-    /* Wait for supervisor to fully exit. Worst case: power-on 8s + AT sync
-     * retry loop ~20s + teardown. Cap at 35s. Without this, init() can be
-     * called while the old task is still operating the modem hardware. */
-    if (s.events) {
-        EventBits_t bits = xEventGroupWaitBits(s.events, CELL_TASK_EXITED,
-                                               pdFALSE, pdFALSE, pdMS_TO_TICKS(35000));
+    /* 等待 supervisor 完成 teardown 并进入稳定挂起态。stop_in_progress
+     * 阻止下一 init 清除复用的完成位，也避免并发 deinit 双重回收句柄。 */
+    if (sup_task != NULL && events != NULL) {
+        const TickType_t wait_limit = pdMS_TO_TICKS(35000);
+        TickType_t wait_started = xTaskGetTickCount();
+        EventBits_t bits = xEventGroupWaitBits(events, CELL_TASK_EXITED,
+                                               pdFALSE, pdFALSE, wait_limit);
         if (!(bits & CELL_TASK_EXITED)) {
-            ESP_LOGE(TAG, "supervisor did not exit within 35s; forcing handle reset");
-            s.sup_task = NULL;
+            result = ESP_ERR_TIMEOUT;
+        } else {
+            while (eTaskGetState(sup_task) != eSuspended) {
+                if ((xTaskGetTickCount() - wait_started) >= wait_limit) {
+                    result = ESP_ERR_TIMEOUT;
+                    break;
+                }
+                vTaskDelay(1);
+            }
         }
     }
 
-    esp_event_handler_unregister(IP_EVENT, IP_EVENT_PPP_GOT_IP,  on_ip_event);
-    esp_event_handler_unregister(IP_EVENT, IP_EVENT_PPP_LOST_IP, on_ip_event);
-    return ESP_OK;
+    lifecycle_lock();
+    if (reap_exited_supervisor_locked()) {
+        result = ESP_OK;
+    } else {
+        result = ESP_ERR_TIMEOUT;
+    }
+    s.stop_in_progress = false;
+    lifecycle_unlock();
+
+    if (result == ESP_ERR_TIMEOUT)
+        ESP_LOGE(TAG, "supervisor 未在 35 秒内完成退出");
+    return result;
 }
 
 esp_err_t cellular_4g_wait_for_ip(uint32_t timeout_ms)

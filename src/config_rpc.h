@@ -33,7 +33,7 @@ esp_err_t config_rpc_restart(const char *type, char **resp_json, int *status,
 
 /* 调度后台 pkt_fwd 重启（SX1302 硬复位 + start）。导出以便尚未迁移的少数
  * web handler 共用同一实现。 */
-void config_rpc_schedule_pkt_fwd_restart(void);
+esp_err_t config_rpc_schedule_pkt_fwd_restart(void);
 
 /* 调度冷重启（延时 ~1.5s 让响应送达后 esp_restart）。供切换上行驱动用。 */
 void config_rpc_schedule_reboot(void);

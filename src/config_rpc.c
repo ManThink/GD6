@@ -13,6 +13,7 @@
 #include "esp_netif.h"
 
 #include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
 #include "freertos/task.h"
 
 #include "parson.h"
@@ -20,6 +21,7 @@
 #include "ethernet_w5500.h"
 #include "wifi_ap.h"
 #include "pkt_fwd.h"
+#include "basicstation.h"
 #include "cellular_4g.h"
 #include "net_route_mgr.h"
 #include "mqtt_bridge.h"
@@ -28,6 +30,13 @@
 #include "uplink_driver.h"
 
 static const char *TAG = "config_rpc";
+static portMUX_TYPE s_pkt_fwd_restart_lock = portMUX_INITIALIZER_UNLOCKED;
+static TaskHandle_t s_pkt_fwd_restart_task = NULL;
+static bool s_pkt_fwd_restart_creating = false;
+static StaticSemaphore_t s_pkt_fwd_restart_mutex_storage;
+static SemaphoreHandle_t s_pkt_fwd_restart_mutex;
+static bool s_uplink_driver_reboot_pending;
+static unsigned s_uplink_driver_change_in_progress;
 
 /* ---- helpers ---- */
 
@@ -186,37 +195,156 @@ static esp_err_t respond_err(char **resp, int *status, int code, const char *msg
 
 /* ---- pkt_fwd 后台重启（自 web_server.c 整体迁移）---- */
 
-/* 后台任务：停 packet forwarder，等待完全退出，复位 SX1302 后重启。 */
+static esp_err_t ensure_pkt_fwd_restart_mutex(void)
+{
+    portENTER_CRITICAL(&s_pkt_fwd_restart_lock);
+    if (s_pkt_fwd_restart_mutex == NULL) {
+        s_pkt_fwd_restart_mutex =
+            xSemaphoreCreateMutexStatic(&s_pkt_fwd_restart_mutex_storage);
+    }
+    SemaphoreHandle_t mutex = s_pkt_fwd_restart_mutex;
+    portEXIT_CRITICAL(&s_pkt_fwd_restart_lock);
+    configASSERT(mutex != NULL);
+    return mutex != NULL ? ESP_OK : ESP_ERR_NO_MEM;
+}
+
+/* 驱动配置写盘期间以及冷重启真正发生前，任何热重启都必须被门禁。
+ * 计数器使并发写请求中一个失败不会清掉另一个已成功请求的门禁。 */
+static void begin_uplink_driver_change(void)
+{
+    portENTER_CRITICAL(&s_pkt_fwd_restart_lock);
+    s_uplink_driver_change_in_progress++;
+    portEXIT_CRITICAL(&s_pkt_fwd_restart_lock);
+}
+
+static void finish_uplink_driver_change(bool persisted)
+{
+    portENTER_CRITICAL(&s_pkt_fwd_restart_lock);
+    configASSERT(s_uplink_driver_change_in_progress > 0);
+    if (s_uplink_driver_change_in_progress > 0)
+        s_uplink_driver_change_in_progress--;
+    if (persisted)
+        s_uplink_driver_reboot_pending = true;
+    portEXIT_CRITICAL(&s_pkt_fwd_restart_lock);
+}
+
+static bool pkt_fwd_restart_allowed(void)
+{
+    portENTER_CRITICAL(&s_pkt_fwd_restart_lock);
+    bool blocked = s_uplink_driver_reboot_pending ||
+                   s_uplink_driver_change_in_progress != 0;
+    portEXIT_CRITICAL(&s_pkt_fwd_restart_lock);
+
+    /* persisted driver 只是期望态；冷切换窗口内仍可能是旧 BasicStation
+     * 实例占用 SX1302，因此还要检查当前真实运行态。 */
+    return !blocked &&
+           !basicstation_is_running() &&
+           uplink_driver_get() == UPLINK_PKTFWD;
+}
+
+/* 同步 RPC 与常驻 worker 共用本 helper，保证 SX1302 和 packet forwarder
+ * 的完整 stop/wait/selftest/start 序列不会并发交错。 */
+static esp_err_t pkt_fwd_restart_once(void)
+{
+    esp_err_t err = ensure_pkt_fwd_restart_mutex();
+    if (err != ESP_OK)
+        return err;
+
+    BaseType_t taken =
+        xSemaphoreTake(s_pkt_fwd_restart_mutex, portMAX_DELAY);
+    configASSERT(taken == pdTRUE);
+    if (taken != pdTRUE)
+        return ESP_FAIL;
+
+    if (!pkt_fwd_restart_allowed()) {
+        err = ESP_ERR_INVALID_STATE;
+        goto out;
+    }
+
+    if (pkt_fwd_is_running()) {
+        err = pkt_fwd_stop();
+        if (err != ESP_OK)
+            goto out;
+        err = pkt_fwd_wait_stopped(30000);
+        if (err != ESP_OK)
+            goto out;
+    }
+
+    /* lgw_start() 前必须硬复位 SX1302/SX1250，否则无法重入 STANDBY_RC。 */
+    err = sx1302_selftest();
+    if (err != ESP_OK)
+        goto out;
+    err = pkt_fwd_start();
+
+out:
+    {
+        BaseType_t given = xSemaphoreGive(s_pkt_fwd_restart_mutex);
+        configASSERT(given == pdTRUE);
+        if (given != pdTRUE && err == ESP_OK)
+            err = ESP_FAIL;
+    }
+    return err;
+}
+
+/* 后台任务常驻等待通知，失败后仍可由下一次配置请求再次唤醒。 */
 static void pkt_fwd_restart_task(void *arg)
 {
     (void)arg;
-    if (pkt_fwd_is_running()) {
-        pkt_fwd_stop();
-        if (pkt_fwd_wait_stopped(30000) != ESP_OK) {
-            ESP_LOGE(TAG, "pkt_fwd_restart: old task did not exit; aborting restart");
-            vTaskDelete(NULL);
-            return;
+    for (;;) {
+        ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+        esp_err_t restart_err = pkt_fwd_restart_once();
+        if (restart_err == ESP_ERR_INVALID_STATE) {
+            ESP_LOGW(TAG, "当前为 BasicStation 模式，忽略 packet forwarder 重启");
+        } else if (restart_err != ESP_OK) {
+            ESP_LOGE(TAG, "packet forwarder 重启失败：%s",
+                     esp_err_to_name(restart_err));
         }
     }
-    /* lgw_start() 前必须硬复位 SX1302/SX1250，否则无法重入 STANDBY_RC，
-     * lgw_start() 会以 "Failed to set SX1250_0 in STANDBY_RC mode" 失败。
-     * 开机 phase 5 也是用 sx1302_selftest() 复位后首启，这里镜像同款。 */
-    if (sx1302_selftest() != ESP_OK) {
-        ESP_LOGE(TAG, "pkt_fwd_restart: SX1302 reset/selftest failed; aborting restart");
-        vTaskDelete(NULL);
-        return;
-    }
-    if (pkt_fwd_start() != ESP_OK) {
-        ESP_LOGE(TAG, "pkt_fwd_restart: start failed");
-    }
-    vTaskDelete(NULL);
 }
 
-void config_rpc_schedule_pkt_fwd_restart(void)
+esp_err_t config_rpc_schedule_pkt_fwd_restart(void)
 {
-    if (xTaskCreatePinnedToCore(pkt_fwd_restart_task, "pf_restart", 4096, NULL, 4, NULL, tskNO_AFFINITY) != pdPASS) {
-        ESP_LOGE(TAG, "failed to spawn pkt_fwd restart task");
+    if (!pkt_fwd_restart_allowed())
+        return ESP_ERR_INVALID_STATE;
+
+    TaskHandle_t task = NULL;
+    bool create_task = false;
+
+    portENTER_CRITICAL(&s_pkt_fwd_restart_lock);
+    if (s_pkt_fwd_restart_task != NULL) {
+        task = s_pkt_fwd_restart_task;
+    } else if (s_pkt_fwd_restart_creating) {
+        portEXIT_CRITICAL(&s_pkt_fwd_restart_lock);
+        ESP_LOGW(TAG, "pkt_fwd 重启 worker 正在创建");
+        return ESP_ERR_INVALID_STATE;
+    } else {
+        s_pkt_fwd_restart_creating = true;
+        create_task = true;
     }
+    portEXIT_CRITICAL(&s_pkt_fwd_restart_lock);
+
+    if (create_task) {
+        BaseType_t ok = xTaskCreatePinnedToCore(pkt_fwd_restart_task,
+            "pf_restart", 4096, NULL, 4,
+            &task, tskNO_AFFINITY);
+        portENTER_CRITICAL(&s_pkt_fwd_restart_lock);
+        s_pkt_fwd_restart_creating = false;
+        if (ok == pdPASS)
+            s_pkt_fwd_restart_task = task;
+        portEXIT_CRITICAL(&s_pkt_fwd_restart_lock);
+        if (ok != pdPASS) {
+            ESP_LOGE(TAG, "创建 packet forwarder 重启 worker 失败");
+            return ESP_ERR_NO_MEM;
+        }
+    }
+
+    if (task == NULL)
+        return ESP_FAIL;
+    if (xTaskNotifyGive(task) != pdPASS) {
+        ESP_LOGE(TAG, "通知 pkt_fwd 重启任务失败");
+        return ESP_FAIL;
+    }
+    return ESP_OK;
 }
 
 static void reboot_task(void *arg)
@@ -241,15 +369,16 @@ esp_err_t config_rpc_restart(const char *type, char **resp, int *status, bool *r
     if (reboot_after_send) *reboot_after_send = false;
 
     if (type && strcmp(type, "lora") == 0) {
-        pkt_fwd_stop();
-        /* 工作线程在下一个 wait_ms 边界退出，慢 socket 下主循环最多 ~30 s。 */
-        if (pkt_fwd_wait_stopped(30000) != ESP_OK)
-            return respond_err(resp, status, 500, "old task did not exit in time");
-        /* 复位 SX1302 后再 start（见 pkt_fwd_restart_task）。 */
-        if (sx1302_selftest() != ESP_OK)
-            return respond_err(resp, status, 500, "SX1302 reset failed");
-        if (pkt_fwd_start() != ESP_OK)
-            return respond_err(resp, status, 500, "start failed");
+        esp_err_t restart_err = pkt_fwd_restart_once();
+        if (restart_err != ESP_OK) {
+            ESP_LOGE(TAG, "同步 LoRa 重启失败：%s",
+                     esp_err_to_name(restart_err));
+            return respond_err(
+                resp, status, 500,
+                restart_err == ESP_ERR_INVALID_STATE
+                    ? "当前上行驱动不是 packet forwarder"
+                    : "LoRa 重启失败");
+        }
         JSON_Value *r = json_value_init_object();
         json_object_set_boolean(json_value_get_object(r), "restarted", true);
         return respond(resp, status, 200, r);
@@ -636,6 +765,7 @@ static esp_err_t cr_lora_set(const char *body, char **resp, int *status)
         const char *od = json_object_get_string(gco, "uplink_driver");
         if (od) { strncpy(old_drv, od, sizeof(old_drv) - 1); old_drv[sizeof(old_drv) - 1] = 0; }
     }
+    uplink_driver_t expected_driver = uplink_driver_parse(old_drv);
     bool driver_changed = false;
     if (json_has(j, "uplink_driver")) {
         const char *nd = json_object_get_string(j, "uplink_driver");
@@ -644,6 +774,7 @@ static esp_err_t cr_lora_set(const char *body, char **resp, int *status)
             return respond_err(resp, status, 400, "uplink_driver must be 'pktfwd' or 'station'");
         }
         json_object_set_string(gco, "uplink_driver", nd);
+        expected_driver = uplink_driver_parse(nd);
         driver_changed = (strcmp(nd, old_drv) != 0);
     }
 
@@ -749,7 +880,11 @@ static esp_err_t cr_lora_set(const char *body, char **resp, int *status)
     bool auto_restart = true;
     if (json_has(j, "restart")) auto_restart = json_object_get_boolean(j, "restart");
 
+    if (driver_changed)
+        begin_uplink_driver_change();
     JSON_Status st = json_serialize_to_file(gc, "/spiffs/global_conf.json");
+    if (driver_changed)
+        finish_uplink_driver_change(st == JSONSuccess);
     json_value_free(gc);
     json_value_free(in);
     if (st != JSONSuccess) {
@@ -769,17 +904,20 @@ static esp_err_t cr_lora_set(const char *body, char **resp, int *status)
         return respond(resp, status, 200, r);
     }
 
-    /* driver 未变：沿用热重启，但以 pkt_fwd_is_running() 守卫——station 运行时
-     * pkt_fwd 未运行，不可被 /api/lora PUT 误启（撞 SX1302）。 */
-    if (auto_restart && pkt_fwd_is_running()) {
-        config_rpc_schedule_pkt_fwd_restart();
+    /* 按持久化后的期望驱动调度；即使上次启动失败，也要允许通知 worker 重试。 */
+    if (auto_restart && expected_driver == UPLINK_PKTFWD) {
+        if (config_rpc_schedule_pkt_fwd_restart() != ESP_OK) {
+            json_value_free(r);
+            return respond_err(resp, status, 500,
+                               "配置已保存，但重启调度失败");
+        }
         json_object_set_boolean(ro, "restart_scheduled", true);
     } else {
         json_object_set_boolean(ro, "restart_scheduled", false);
-        if (!pkt_fwd_is_running())
-            json_object_set_string(ro, "note", "pkt_fwd not running (station mode?) — change persisted");
+        if (expected_driver != UPLINK_PKTFWD)
+            json_object_set_string(ro, "note", "BasicStation 模式不启动 packet forwarder");
         else
-            json_object_set_string(ro, "note", "LoRa gateway restart required");
+            json_object_set_string(ro, "note", "配置已保存，未请求 LoRa 重启");
     }
     return respond(resp, status, 200, r);
 }
@@ -833,19 +971,30 @@ static esp_err_t cr_cellular_set(const char *body, char **resp, int *status)
     /* 运行时副作用 */
     net_route_mgr_set_priority(next.priority == CELL_PRIORITY_PRIMARY ? NET_LINK_4G : NET_LINK_ETH);
 
-    bool was_enabled = cur.enabled;
-    bool now_enabled = next.enabled;
-    bool apn_changed = (strcmp(cur.apn, next.apn) != 0);
+    bool connection_changed =
+        strcmp(cur.apn, next.apn) != 0 ||
+        strcmp(cur.username, next.username) != 0 ||
+        strcmp(cur.password, next.password) != 0 ||
+        strcmp(cur.pin, next.pin) != 0;
 
-    if (was_enabled && !now_enabled) {
-        cellular_4g_deinit();
-    } else if (!was_enabled && now_enabled) {
-        cellular_4g_init();
-    } else if (now_enabled && apn_changed) {
-        cellular_4g_deinit();
-        cellular_4g_init();
+    esp_err_t apply_err = ESP_OK;
+    if (!next.enabled) {
+        apply_err = cellular_4g_deinit();
+    } else if (connection_changed) {
+        apply_err = cellular_4g_deinit();
+        if (apply_err == ESP_OK)
+            apply_err = cellular_4g_init();
+    } else {
+        /* 即使持久化配置未变化也调用幂等 init，使上次启动失败可以重试。 */
+        apply_err = cellular_4g_init();
     }
-    net_route_mgr_set_netifs(ethernet_w5500_get_netif(), cellular_4g_get_netif());
+
+    if (apply_err != ESP_OK) {
+        ESP_LOGE(TAG, "4G 配置已保存，但运行时应用失败：%s",
+                 esp_err_to_name(apply_err));
+        return respond_err(resp, status, 500,
+                           "配置已保存，但运行时应用失败");
+    }
 
     JSON_Value *ok = json_value_init_object();
     json_object_set_boolean(json_value_get_object(ok), "applied", true);
@@ -941,12 +1090,17 @@ static esp_err_t cr_mqtt_bridge_set(const char *body, char **resp, int *status)
         (cur.enabled != next.enabled) ||
         (cur.local_port_up != next.local_port_up) ||
         (cur.local_port_dn != next.local_port_dn);
+    uplink_driver_t expected_driver = uplink_driver_get();
 
     JSON_Value *r = json_value_init_object();
     JSON_Object *ro = json_value_get_object(r);
     json_object_set_boolean(ro, "applied", true);
-    if (need_pkt_fwd_restart && pkt_fwd_is_running()) {
-        config_rpc_schedule_pkt_fwd_restart();
+    if (need_pkt_fwd_restart && expected_driver == UPLINK_PKTFWD) {
+        if (config_rpc_schedule_pkt_fwd_restart() != ESP_OK) {
+            json_value_free(r);
+            return respond_err(resp, status, 500,
+                               "配置已保存，但重启调度失败");
+        }
         json_object_set_boolean(ro, "pkt_fwd_restart", true);
     } else {
         json_object_set_boolean(ro, "pkt_fwd_restart", false);

@@ -69,12 +69,13 @@ enum { SYS_CRED_CUPS, SYS_CRED_TC, SYS_CRED_MAX };  // cat - category
 enum { SYS_CRED_REG, SYS_CRED_BAK, SYS_CRED_BOOT }; // set - set of configs
 enum { SYS_CRED_TRUST, SYS_CRED_MYCERT, SYS_CRED_MYKEY, SYS_CRED_NELEMS };
 enum { SYS_AUTH_NONE, SYS_AUTH_SERVER, SYS_AUTH_BOTH, SYS_AUTH_TOKEN };
+enum { SYS_CRED_MAX_BUNDLE_SIZE = 64 * 1024 };
 str_t sys_credcat2str (int cred_cat);
 str_t sys_credset2str (int cred_set);
 int   sys_cred (int cred_cat, int cred_set, str_t* elems, int* elemslen);
-void  sys_credStart (int cred_cat, int len);
-void  sys_credWrite  (int cred_cat, u1_t* data, int off, int len);
-void  sys_credComplete (int cred_cat, int len);
+int   sys_credStart (int cred_cat, int len);
+int   sys_credWrite (int cred_cat, u1_t* data, int off, int len);
+int   sys_credComplete (int cred_cat, int len);
 
 void  sys_updateStart  (int len);
 void  sys_updateWrite  (u1_t* data, int off, int len);

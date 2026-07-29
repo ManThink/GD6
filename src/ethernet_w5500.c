@@ -1,5 +1,6 @@
 #include <string.h>
 #include <stdlib.h>
+#include <stdint.h>
 #include <time.h>
 #include <sys/time.h>
 
@@ -24,6 +25,7 @@
 
 #include "driver/gpio.h"
 #include "driver/spi_master.h"
+#include "soc/soc_caps.h"
 
 #include "lwip/ip_addr.h"
 
@@ -52,12 +54,174 @@ static bool                         s_power_on           = false;
 static SemaphoreHandle_t            s_operation_mutex    = NULL;
 static SemaphoreHandle_t            s_power_mutex        = NULL;
 
+#define W5500_SPI_LOCK_TIMEOUT_MS 50
+
+typedef struct {
+    spi_host_device_t host;
+    const spi_device_interface_config_t *device_config;
+} w5500_spi_driver_config_t;
+
+typedef struct {
+    spi_device_handle_t device;
+    SemaphoreHandle_t mutex;
+} w5500_spi_context_t;
+
 /* ---------- event handlers (forward) ---------- */
 static void eth_event_cb(void *arg, esp_event_base_t base, int32_t id, void *data);
 static void got_ip_cb(void *arg, esp_event_base_t base, int32_t id, void *data);
 static void lost_ip_cb(void *arg, esp_event_base_t base, int32_t id, void *data);
 
 /* ---------- helpers ---------- */
+
+static void *w5500_spi_custom_init(const void *config)
+{
+    const w5500_spi_driver_config_t *driver_config =
+        (const w5500_spi_driver_config_t *)config;
+    if (driver_config == NULL || driver_config->device_config == NULL) {
+        return NULL;
+    }
+
+    w5500_spi_context_t *context = calloc(1, sizeof(*context));
+    if (context == NULL) {
+        ESP_LOGE(TAG, "W5500 SPI 上下文分配失败");
+        return NULL;
+    }
+
+    esp_err_t ret = spi_bus_add_device(
+        driver_config->host, driver_config->device_config, &context->device);
+    if (ret != ESP_OK) {
+        ESP_LOGE(TAG, "spi_bus_add_device: %s", esp_err_to_name(ret));
+        free(context);
+        return NULL;
+    }
+
+    context->mutex = xSemaphoreCreateMutex();
+    if (context->mutex == NULL) {
+        ESP_LOGE(TAG, "W5500 SPI 互斥锁分配失败");
+        spi_bus_remove_device(context->device);
+        free(context);
+        return NULL;
+    }
+    return context;
+}
+
+static esp_err_t w5500_spi_custom_deinit(void *spi_context)
+{
+    w5500_spi_context_t *context = (w5500_spi_context_t *)spi_context;
+    if (context == NULL) {
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    esp_err_t ret = ESP_OK;
+    if (context->device != NULL) {
+        ret = spi_bus_remove_device(context->device);
+        if (ret != ESP_OK) {
+            ESP_LOGE(TAG, "spi_bus_remove_device: %s", esp_err_to_name(ret));
+        }
+    }
+    if (context->mutex != NULL) {
+        vSemaphoreDelete(context->mutex);
+    }
+    free(context);
+    return ret;
+}
+
+static esp_err_t w5500_spi_custom_transfer(
+    void *spi_context,
+    uint32_t cmd,
+    uint32_t addr,
+    const void *tx_data,
+    void *rx_data,
+    uint32_t len)
+{
+    w5500_spi_context_t *context = (w5500_spi_context_t *)spi_context;
+    if (context == NULL || context->device == NULL || context->mutex == NULL) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    if (len == 0) {
+        return ESP_OK;
+    }
+    if ((tx_data == NULL) == (rx_data == NULL)) {
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    const char *direction = tx_data != NULL ? "TX" : "RX";
+    if (xSemaphoreTake(
+            context->mutex,
+            pdMS_TO_TICKS(W5500_SPI_LOCK_TIMEOUT_MS)) != pdTRUE) {
+        ESP_LOGE(TAG, "W5500 SPI %s 加锁超时", direction);
+        return ESP_ERR_TIMEOUT;
+    }
+
+    esp_err_t ret = spi_device_acquire_bus(context->device, portMAX_DELAY);
+    bool bus_acquired = (ret == ESP_OK);
+    if (!bus_acquired) {
+        ESP_LOGE(TAG, "W5500 SPI %s 获取总线失败: %s",
+                 direction, esp_err_to_name(ret));
+        goto out;
+    }
+
+    const uint8_t *tx_bytes = (const uint8_t *)tx_data;
+    uint8_t *rx_bytes = (uint8_t *)rx_data;
+    uint32_t offset = 0;
+    uint16_t command = (uint16_t)cmd;
+
+    while (offset < len) {
+        uint32_t remaining = len - offset;
+        uint32_t chunk = remaining > SOC_SPI_MAXIMUM_BUFFER_SIZE
+            ? SOC_SPI_MAXIMUM_BUFFER_SIZE
+            : remaining;
+        spi_transaction_t transaction = {
+            .cmd = command,
+            .addr = addr,
+            .length = chunk * 8,
+            .tx_buffer = tx_bytes ? tx_bytes + offset : NULL,
+            .rx_buffer = rx_bytes ? rx_bytes + offset : NULL,
+        };
+
+        ret = spi_device_polling_transmit(context->device, &transaction);
+        if (ret != ESP_OK) {
+            ESP_LOGE(TAG,
+                     "W5500 SPI %s 在 offset=%lu len=%lu 处失败: %s",
+                     direction,
+                     (unsigned long)offset,
+                     (unsigned long)chunk,
+                     esp_err_to_name(ret));
+            break;
+        }
+        offset += chunk;
+        command = (uint16_t)(command + chunk);
+    }
+
+out:
+    if (bus_acquired) {
+        spi_device_release_bus(context->device);
+    }
+    xSemaphoreGive(context->mutex);
+    return ret;
+}
+
+static esp_err_t w5500_spi_custom_read(
+    void *spi_context,
+    uint32_t cmd,
+    uint32_t addr,
+    void *data,
+    uint32_t data_len)
+{
+    return w5500_spi_custom_transfer(
+        spi_context, cmd, addr, NULL, data, data_len);
+}
+
+static esp_err_t w5500_spi_custom_write(
+    void *spi_context,
+    uint32_t cmd,
+    uint32_t addr,
+    const void *data,
+    uint32_t data_len)
+{
+    return w5500_spi_custom_transfer(
+        spi_context, cmd, addr, data, NULL, data_len);
+}
 
 static esp_err_t ensure_power_mutex(void)
 {
@@ -214,7 +378,7 @@ esp_err_t ethernet_w5500_init(void)
         .quadwp_io_num = -1,
         .quadhd_io_num = -1,
     };
-    err = spi_bus_initialize(W5500_SPI_HOST, &buscfg, SPI_DMA_CH_AUTO);
+    err = spi_bus_initialize(W5500_SPI_HOST, &buscfg, SPI_DMA_DISABLED);
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "spi_bus_initialize: %s", esp_err_to_name(err));
         goto fail;
@@ -228,12 +392,21 @@ esp_err_t ethernet_w5500_init(void)
         .mode = 0,
         .clock_speed_hz = W5500_SPI_CLOCK_MHZ * 1000 * 1000,
         .spics_io_num = W5500_PIN_CS,
-        .queue_size = 20,
+        .queue_size = 1,
+    };
+    w5500_spi_driver_config_t custom_spi_cfg = {
+        .host = W5500_SPI_HOST,
+        .device_config = &devcfg,
     };
 
     /* 5. W5500 MAC/PHY configs */
     eth_w5500_config_t w5500_cfg = ETH_W5500_DEFAULT_CONFIG(W5500_SPI_HOST, &devcfg);
     w5500_cfg.int_gpio_num = W5500_PIN_INT;
+    w5500_cfg.custom_spi_driver.config = &custom_spi_cfg;
+    w5500_cfg.custom_spi_driver.init = w5500_spi_custom_init;
+    w5500_cfg.custom_spi_driver.deinit = w5500_spi_custom_deinit;
+    w5500_cfg.custom_spi_driver.read = w5500_spi_custom_read;
+    w5500_cfg.custom_spi_driver.write = w5500_spi_custom_write;
 
     eth_mac_config_t mac_cfg = ETH_MAC_DEFAULT_CONFIG();
     mac_cfg.rx_task_stack_size = 4096;

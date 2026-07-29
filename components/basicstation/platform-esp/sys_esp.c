@@ -182,12 +182,37 @@ static str_t* cred_files (int cred_cat) {
 
 /* ---------- CUPS 凭据写回辅助 ---------- */
 
-/* 文件级暂存：一次写一类凭据（CUPS 串行交付，无并发/重入） */
-static char* s_pendData    = NULL;   /* sys_credStart 分配，credComplete 释放 */
-static u4_t  s_updateState = 0;      /* bit<cat> 标记该类有待提交的 .tmp */
+/* 文件级暂存：一次写一类凭据（CUPS 串行交付，无并发/重入）。 */
+static char   *s_pendData = NULL;
+static size_t  s_pendCapacity = 0;
+static int     s_pendCredCat = -1;
+static u4_t    s_updateState = 0;
+
+static void cred_path(char *out, size_t outsz, int cred_cat, int ext, int is_tmp);
+
+static void cred_clear_pending(void) {
+    free(s_pendData);
+    s_pendData = NULL;
+    s_pendCapacity = 0;
+    s_pendCredCat = -1;
+}
+
+static void cred_remove_temp_files(int cred_cat) {
+    if (cred_cat < 0 || cred_cat >= SYS_CRED_MAX) return;
+    for (int ext = SYS_CRED_TRUST; ext < SYS_CRED_NELEMS; ext++) {
+        char path[64];
+        cred_path(path, sizeof(path), cred_cat, ext, 1);
+        remove(path);
+    }
+}
+
+static bool zero_marker(const u1_t *ptr, size_t remaining) {
+    return remaining >= 4 &&
+           ptr[0] == 0 && ptr[1] == 0 && ptr[2] == 0 && ptr[3] == 0;
+}
 
 /* 把 (cred_cat, ext) 映射到 SPIFFS 路径；is_tmp 非 0 → 追加 .tmp。写入 out。 */
-static void cred_path (char* out, size_t outsz, int cred_cat, int ext, int is_tmp) {
+static void cred_path(char *out, size_t outsz, int cred_cat, int ext, int is_tmp) {
     snprintf(out, outsz, "%s%s", cred_files(cred_cat)[ext], is_tmp ? ".tmp" : "");
 }
 
@@ -201,14 +226,31 @@ static int cred_writeFile (const char* path, const char* data, int len) {
     return ok;
 }
 
-/* ASN.1 DER：判定 SEQUENCE（0x30 开头）+ 取整段长度（含头）。移植上游 sys.c。 */
-#define ASN1_ISSEQ(PTR) ( (unsigned char)(PTR)[0] == 0x30 )
-static inline int asn1_seqlen (const char* ptr) {
-    if (ptr[1] & 0x80) {
-        return (( ((u2_t)(unsigned char)ptr[2]) << 8) | ((u2_t)(unsigned char)ptr[3])) + 4;
-    } else {
-        return (unsigned char)ptr[1] + 2;
+/* ASN.1 DER：判定 SEQUENCE（0x30 开头）并取整段长度（含头）。 */
+static bool asn1_seqlen(const u1_t *ptr, size_t remaining, size_t *seq_len) {
+    if (ptr == NULL || seq_len == NULL || remaining < 2 || ptr[0] != 0x30)
+        return false;
+
+    size_t header_len = 2;
+    size_t payload_len = ptr[1];
+    if ((ptr[1] & 0x80) != 0) {
+        size_t len_bytes = ptr[1] & 0x7f;
+        if (len_bytes == 0 || len_bytes > 2 || remaining < 2 + len_bytes)
+            return false;
+        if (ptr[2] == 0)
+            return false;
+        payload_len = 0;
+        for (size_t i = 0; i < len_bytes; i++)
+            payload_len = (payload_len << 8) | ptr[2 + i];
+        if ((len_bytes == 1 && payload_len < 128) ||
+            (len_bytes == 2 && payload_len <= 255))
+            return false;
+        header_len += len_bytes;
     }
+    if (payload_len > remaining - header_len)
+        return false;
+    *seq_len = header_len + payload_len;
+    return true;
 }
 
 #define URI_BUF_SZ 256   /* sys_uri 的 tc/cups uri 静态缓冲尺寸 */
@@ -280,93 +322,95 @@ int sys_cred (int cred_cat, int cred_set, str_t* elems, int* elemslen) {
 str_t sys_credcat2str (int cred_cat) { return cred_cat == SYS_CRED_TC ? "tc" : "cups"; }
 str_t sys_credset2str (int cred_set) { (void)cred_set; return "reg"; }
 
-void sys_credStart (int cred_cat, int len) {
-    (void)cred_cat;
-    free(s_pendData);
-    s_pendData = malloc((size_t)len + 1);   /* +1 给 credComplete 的结尾 NUL */
+int sys_credStart(int cred_cat, int len) {
+    cred_clear_pending();
+    if ((cred_cat != SYS_CRED_CUPS && cred_cat != SYS_CRED_TC) ||
+        len <= 0 || len > SYS_CRED_MAX_BUNDLE_SIZE)
+        return 0;
+    s_pendData = malloc((size_t)len);
+    if (s_pendData == NULL)
+        return 0;
+    s_pendCapacity = (size_t)len;
+    s_pendCredCat = cred_cat;
+    return 1;
 }
 
-void sys_credWrite (int cred_cat, u1_t* data, int off, int len) {
-    if (!s_pendData) return;
+int sys_credWrite(int cred_cat, u1_t *data, int off, int len) {
+    if (s_pendData == NULL || data == NULL ||
+        cred_cat != s_pendCredCat || off < 0 || len < 0 ||
+        (size_t)off > s_pendCapacity ||
+        (size_t)len > s_pendCapacity - (size_t)off)
+        return 0;
     memcpy(s_pendData + off, data, (size_t)len);
-    s_updateState |= 1u << cred_cat;
+    return 1;
 }
 
-void sys_credComplete (int cred_cat, int len) {
-    if (!s_pendData) return;
-    s_pendData[len] = 0;
-    char* data[SYS_CRED_NELEMS];
-    int   datalen[SYS_CRED_NELEMS];
-    u4_t to, co, ko, tl, cl, kl;
+int sys_credComplete(int cred_cat, int len) {
+    char *data[SYS_CRED_NELEMS];
+    int datalen[SYS_CRED_NELEMS];
+    size_t trust_len = 0, cert_len = 0, key_len = 0;
+    size_t cert_off, key_off, consumed;
+    bool cert_missing = false;
 
-    /* Trust：必须是 ASN.1 SEQUENCE */
-    if (!ASN1_ISSEQ(s_pendData)) {
-        ESP_LOGE(SYSTAG, "credComplete(%s): ASN.1 SEQ expected for trust (0x%02x)",
-                 sys_credcat2str(cred_cat), (unsigned char)s_pendData[0]);
+    if (s_pendData == NULL || cred_cat != s_pendCredCat ||
+        len < 0 || (size_t)len != s_pendCapacity)
         goto parsing_failed;
-    }
-    to = 0;
-    tl = asn1_seqlen(s_pendData + to);
 
-    /* Client cert：0x00 表示无证书；否则 ASN.1 SEQ */
-    co = to + tl;
-    if (s_pendData[co] == 0x00) {
-        cl = 0;
-        ko = co + 4;
+    if (!asn1_seqlen((const u1_t *)s_pendData, s_pendCapacity, &trust_len))
+        goto parsing_failed;
+
+    cert_off = trust_len;
+    if (zero_marker((const u1_t *)s_pendData + cert_off,
+                    s_pendCapacity - cert_off)) {
+        cert_missing = true;
+        key_off = cert_off + 4;
     } else {
-        if (!ASN1_ISSEQ(s_pendData + co)) {
-            ESP_LOGE(SYSTAG, "credComplete(%s): ASN.1 SEQ expected for cert (0x%02x)",
-                     sys_credcat2str(cred_cat), (unsigned char)s_pendData[co]);
+        if (!asn1_seqlen((const u1_t *)s_pendData + cert_off,
+                         s_pendCapacity - cert_off, &cert_len))
             goto parsing_failed;
-        }
-        cl = asn1_seqlen(s_pendData + co);
-        ko = co + cl;
-    }
-    if (ko > (u4_t)len) {
-        ESP_LOGE(SYSTAG, "credComplete(%s): expecting more data (key_off=%u total=%d)",
-                 sys_credcat2str(cred_cat), ko, len);
-        goto parsing_failed;
+        key_off = cert_off + cert_len;
     }
 
-    /* Key：ASN.1 SEQ（DER 私钥）/ 0x00（无）/ 其它（token，取剩余全部） */
-    if (ASN1_ISSEQ(&s_pendData[ko])) {
-        kl = asn1_seqlen(s_pendData + ko);
-    } else if (s_pendData[ko] == 0x00) {
-        kl = 0;
+    if (key_off >= s_pendCapacity)
+        goto parsing_failed;
+    if (zero_marker((const u1_t *)s_pendData + key_off,
+                    s_pendCapacity - key_off)) {
+        consumed = key_off + 4;
+    } else if (cert_missing) {
+        /* 无客户端证书时，key 段是鉴权 token；首字节即使为 0x30，
+         * 也必须把协议剩余字节全部保留，不能误按 DER 截断。 */
+        key_len = s_pendCapacity - key_off;
+        consumed = s_pendCapacity;
     } else {
-        kl = (u4_t)len - ko;
+        if (!asn1_seqlen((const u1_t *)s_pendData + key_off,
+                         s_pendCapacity - key_off, &key_len))
+            goto parsing_failed;
+        consumed = key_off + key_len;
     }
-
-    data[SYS_CRED_TRUST]  = s_pendData + to; datalen[SYS_CRED_TRUST]  = (int)tl;
-    data[SYS_CRED_MYCERT] = s_pendData + co; datalen[SYS_CRED_MYCERT] = (int)cl;
-    data[SYS_CRED_MYKEY]  = s_pendData + ko; datalen[SYS_CRED_MYKEY]  = (int)kl;
-
-    if (tl + cl + kl > (u4_t)len) {
-        ESP_LOGE(SYSTAG, "credComplete(%s): lengths do not align seg=%d parsed=%u. Ignoring.",
-                 sys_credcat2str(cred_cat), len, tl + cl + kl);
+    if (consumed != s_pendCapacity)
         goto parsing_failed;
-    }
 
-    /* 三段各写 .tmp（缺失段建空文件，commit 时统一 rename） */
+    data[SYS_CRED_TRUST] = s_pendData;
+    data[SYS_CRED_MYCERT] = s_pendData + cert_off;
+    data[SYS_CRED_MYKEY] = s_pendData + key_off;
+    datalen[SYS_CRED_TRUST] = (int)trust_len;
+    datalen[SYS_CRED_MYCERT] = (int)cert_len;
+    datalen[SYS_CRED_MYKEY] = (int)key_len;
+
     for (int ext = SYS_CRED_TRUST; ext < SYS_CRED_NELEMS; ext++) {
         char path[64];
         cred_path(path, sizeof(path), cred_cat, ext, 1);
-        if (!cred_writeFile(path, data[ext], datalen[ext])) {
-            ESP_LOGE(SYSTAG, "credComplete(%s): write %s failed", sys_credcat2str(cred_cat), path);
+        if (!cred_writeFile(path, data[ext], datalen[ext]))
             goto parsing_failed;
-        }
     }
-    ESP_LOGI(SYSTAG, "credComplete(%s): trust=%u cert=%u key=%u bytes -> .tmp",
-             sys_credcat2str(cred_cat), tl, cl, kl);
-    free(s_pendData);
-    s_pendData = NULL;
-    return;
+    s_updateState |= 1u << cred_cat;
+    cred_clear_pending();
+    return 1;
 
 parsing_failed:
-    /* 已写的部分 .tmp 残留无害：错误路径不会触发 commit（cups.c 仅在 CUPS_DONE
-     * 调 sys_commitConfigUpdate），下次交互开头的 sys_resetConfigUpdate 会清理。 */
-    free(s_pendData);
-    s_pendData = NULL;
+    cred_remove_temp_files(cred_cat);
+    cred_clear_pending();
+    return 0;
 }
 
 void sys_backupConfig (int cred_cat) { (void)cred_cat; }
@@ -421,6 +465,7 @@ void sys_updateWrite  (u1_t* data, int off, int len) { (void)data; (void)off; (v
 int  sys_updateCommit (int len) { (void)len; return 0; }
 /* 删所有类别的 .tmp 凭据（放弃未提交的更新） */
 void sys_resetConfigUpdate (void) {
+    cred_clear_pending();
     for (int cat = 0; cat < SYS_CRED_MAX; cat++) {
         for (int ext = SYS_CRED_TRUST; ext < SYS_CRED_NELEMS; ext++) {
             char path[64];

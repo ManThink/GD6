@@ -211,6 +211,15 @@ static esp_err_t api_status_get(httpd_req_t *req)
     json_object_set_number(sys, "uptime_seconds", (double)(xTaskGetTickCount() * portTICK_PERIOD_MS / 1000));
     json_object_set_number(sys, "free_heap", (double)esp_get_free_heap_size());
     json_object_set_number(sys, "total_heap", (double)heap_caps_get_total_size(MALLOC_CAP_DEFAULT));
+    json_object_set_number(
+        sys, "internal_free_heap",
+        (double)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
+    json_object_set_number(
+        sys, "internal_min_free_heap",
+        (double)heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
+    json_object_set_number(
+        sys, "internal_largest_free_block",
+        (double)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
     json_object_set_string(sys, "chip_model", "ESP32-S3");
     json_object_set_string(sys, "sdk_version", esp_get_idf_version());
     {

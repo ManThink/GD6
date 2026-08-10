@@ -70,7 +70,7 @@ describe('NetworkStatusPage', () => {
     expect(container.querySelector('.interface-card [data-icon="link"]')).toBeInTheDocument();
     expect(screen.getAllByText('当前上行')).toHaveLength(1);
     expect(screen.getAllByText('192.168.1.210').length).toBeGreaterThan(0);
-    expect(screen.getAllByText('LGW-Config').length).toBeGreaterThan(0);
+    expect(screen.getAllByText('GD6-5A53012A00000288').length).toBeGreaterThan(0);
     expect(screen.getAllByText('未启用').length).toBeGreaterThan(0);
     expect(screen.getAllByText('10.23.45.67').length).toBeGreaterThan(0);
     expect(screen.getByRole('row', { name: /ETH.*UP.*192\.168\.1\.210/ })).toBeInTheDocument();

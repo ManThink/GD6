@@ -23,8 +23,3 @@ export function sameSubnet(ip: string, gateway: string, mask: string): boolean {
   if (ipValue === null || gatewayValue === null || maskValue === null || !isContiguousMask(mask)) return false;
   return ((ipValue & maskValue) >>> 0) === ((gatewayValue & maskValue) >>> 0);
 }
-
-export function recommendedSsid(gatewayEui: string): string {
-  const normalized = gatewayEui.trim().toUpperCase();
-  return normalized ? `GD6-${normalized}` : '';
-}

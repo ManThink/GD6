@@ -81,7 +81,7 @@ export const STATUS_FIXTURE: GatewayStatus = {
   wifi_ap: {
     started: true,
     ip: '192.168.4.1',
-    ssid: 'LGW-Config',
+    ssid: 'GD6-5A53012A00000288',
     channel: 1,
     connected_stations: 1,
     sta_connected: false,

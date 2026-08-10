@@ -135,7 +135,6 @@ export interface WifiStationUpdate {
 
 export interface WifiUpdate {
   enabled?: boolean;
-  ssid?: string;
   password?: string;
   channel?: number;
   max_connections?: number;

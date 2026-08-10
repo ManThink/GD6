@@ -602,14 +602,11 @@ static esp_err_t cr_wifi_set(const char *body, char **resp, int *status)
     if (!in) return respond_err(resp, status, 400, "Invalid JSON");
     JSON_Object *j = json_value_get_object(in);
 
-    char ssid[33] = "LGW-Config";
     char password[65] = "lgw12345678";
     uint8_t channel = 1, max_conn = 4;
-    wifi_ap_config_load(ssid, sizeof(ssid), password, sizeof(password), &channel, &max_conn);
+    wifi_ap_config_load(NULL, 0, password, sizeof(password), &channel, &max_conn);
 
     const char *s;
-    s = json_object_get_string(j, "ssid");
-    if (s && s[0]) strncpy(ssid, s, sizeof(ssid) - 1);
     s = json_object_get_string(j, "password");
     if (s && s[0]) strncpy(password, s, sizeof(password) - 1);
     if (json_has(j, "channel"))         channel  = (uint8_t)json_object_get_number(j, "channel");
@@ -638,7 +635,7 @@ static esp_err_t cr_wifi_set(const char *body, char **resp, int *status)
         }
     }
 
-    esp_err_t serr = wifi_ap_config_save(ssid, password, channel, max_conn);
+    esp_err_t serr = wifi_ap_config_save(password, channel, max_conn);
 
     JSON_Object *sta_in = json_object_get_object(j, "sta");
     if (sta_in) {

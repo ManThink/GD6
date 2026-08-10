@@ -1,8 +1,7 @@
 {
     "wifi_enabled": true,
     "wifi_ap": {
-        "ssid": "LGW-Config",
-        "password": "lgw12345678",
+        "password": "wifi!0804",
         "channel": 1,
         "max_connections": 4
     },

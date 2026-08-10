@@ -17,7 +17,7 @@ import { WifiPage } from './WifiPage';
 
 const WIFI_CONFIG: WifiConfig = {
   enabled: true,
-  ssid: 'LGW-Config',
+  ssid: 'GD6-5A53012A00000288',
   channel: 1,
   max_connections: 4,
   password_set: true,
@@ -107,27 +107,17 @@ describe('WifiPage', () => {
     expect(screen.getByLabelText('上行 SSID')).toHaveValue('MANTHINK-5G');
   });
 
-  it('对出厂 SSID 显示唯一化警告，并可一键填入推荐值', async () => {
+  it('只读展示由 GatewayID 生成的热点 SSID', async () => {
     const user = userEvent.setup();
     const api = createApi();
     render(<Providers api={api}><WifiPage /></Providers>);
 
-    const warning = await screen.findByRole('alert');
-    expect(warning).toHaveTextContent('当前热点还是出厂默认 SSID');
-    expect(warning).toHaveTextContent('GD6-5A53012A00000288');
-    await user.click(within(warning).getByRole('button', { name: '一键填入' }));
-    expect(screen.getByLabelText('热点 SSID')).toHaveValue('GD6-5A53012A00000288');
-  });
-
-  it('默认处于客户端模式时仍显示出厂 SSID 唯一化警告', async () => {
-    const api = createApi({ ...WIFI_CONFIG, sta: { ...WIFI_CONFIG.sta, enabled: true } });
-    render(<Providers api={api}><WifiPage /></Providers>);
-
-    const warningTitle = await screen.findByText('当前热点还是出厂默认 SSID（LGW-Config）。');
-    const warning = warningTitle.closest('[role="alert"]');
-    expect(warning).not.toBeNull();
-    expect(within(warning as HTMLElement).getByText('GD6-5A53012A00000288')).toBeInTheDocument();
-    expect(screen.getByRole('button', { name: '客户端' })).toHaveAttribute('aria-pressed', 'true');
+    const input = await screen.findByLabelText('热点 SSID');
+    expect(input).toHaveValue('GD6-5A53012A00000288');
+    expect(input).toHaveAttribute('readonly');
+    await user.type(input, '-custom');
+    expect(input).toHaveValue('GD6-5A53012A00000288');
+    expect(screen.queryByRole('button', { name: '一键填入' })).not.toBeInTheDocument();
   });
 
   it('共享状态加载和未知时不把 Wi-Fi 上行误报为未连接', async () => {
@@ -182,6 +172,7 @@ describe('WifiPage', () => {
 
     await waitFor(() => expect(api.putWifi).toHaveBeenCalledOnce());
     let payload = vi.mocked(api.putWifi).mock.calls[0]?.[0];
+    expect(payload).not.toHaveProperty('ssid');
     expect(payload).not.toHaveProperty('password');
     expect(payload?.sta).not.toHaveProperty('password');
 
@@ -189,6 +180,7 @@ describe('WifiPage', () => {
     await user.click(screen.getByRole('button', { name: '保存' }));
     await waitFor(() => expect(api.putWifi).toHaveBeenCalledTimes(2));
     payload = vi.mocked(api.putWifi).mock.calls[1]?.[0];
+    expect(payload).not.toHaveProperty('ssid');
     expect(payload).not.toHaveProperty('password');
     expect(payload?.sta).toMatchObject({ enabled: true, ssid: 'Office-WiFi', password: 'station-secret' });
   });
@@ -222,7 +214,6 @@ describe('WifiPage', () => {
     expect(screen.getByLabelText('上行密码')).toBeDisabled();
     expect(screen.getByRole('button', { name: '扫描' })).toBeDisabled();
     expect(scanRetry).toBeDisabled();
-    expect(screen.getByRole('button', { name: '一键填入' })).toBeDisabled();
     expect(screen.getByRole('button', { name: '重置' })).toBeDisabled();
     await user.click(hotspotMode);
     expect(clientMode).toHaveAttribute('aria-pressed', 'true');
@@ -237,7 +228,7 @@ describe('WifiPage', () => {
 
   it('任务 5 的所有可见文案在四种语言目录中完整且非空', () => {
     const keys = Object.keys(catalogs.zh).filter((key) => /^(ethernet|wifi|cellular)\./.test(key));
-    expect(keys).toHaveLength(137);
+    expect(keys).toHaveLength(131);
     for (const language of LANGUAGES) {
       for (const key of keys) {
         expect(catalogs[language][key as keyof typeof catalogs.zh]).toBeTruthy();
@@ -246,14 +237,14 @@ describe('WifiPage', () => {
   });
 
   it.each([
-    ['ja', 'ホットスポットは工場出荷時の SSID（LGW-Config）のままです。'],
-    ['es', 'El punto de acceso aún usa el SSID de fábrica (LGW-Config).'],
+    ['ja', 'ホットスポット SSID'],
+    ['es', 'SSID del punto de acceso'],
   ] as const)('%s 界面渲染实际 locale 文案而不是 English 回退', async (language, expected) => {
     const api = createApi();
     render(<Providers api={api} language={language}><WifiPage /></Providers>);
 
-    expect(await screen.findByText(expected)).toBeInTheDocument();
-    expect(screen.queryByText(catalogs.en['wifi.factoryTitle'])).not.toBeInTheDocument();
+    expect(await screen.findByLabelText(expected)).toHaveAttribute('readonly');
+    expect(screen.queryByLabelText(catalogs.en['wifi.hotspotSsid'])).not.toBeInTheDocument();
   });
 
   it('卸载时中止进行中的扫描，旧响应不能再更新页面', async () => {

@@ -3,7 +3,7 @@ import { describe, expect, it } from 'vitest';
 // @ts-expect-error 该静态审计只在 Vitest 的 Node 运行时读取源码，生产代码不依赖 Node 类型。
 import { readFileSync } from 'node:fs';
 import { catalogs, LANGUAGES } from '../../i18n/catalog';
-import { isContiguousMask, isIPv4, recommendedSsid, sameSubnet } from './validation';
+import { isContiguousMask, isIPv4, sameSubnet } from './validation';
 
 describe('网络参数校验', () => {
   it.each([
@@ -44,14 +44,9 @@ describe('网络参数校验', () => {
     expect(sameSubnet(ip, gateway, mask)).toBe(expected);
   });
 
-  it('按网关 EUI 生成唯一推荐 SSID', () => {
-    expect(recommendedSsid('5a53012a00000288')).toBe('GD6-5A53012A00000288');
-    expect(recommendedSsid('')).toBe('');
-  });
-
-  it('日语和西班牙语显式声明全部 137 个任务 5 键，禁止展开 English 回退', () => {
+  it('日语和西班牙语显式声明全部 131 个任务 5 键，禁止展开 English 回退', () => {
     const task5Keys = Object.keys(catalogs.zh).filter((key) => /^(ethernet|wifi|cellular)\./.test(key));
-    expect(task5Keys).toHaveLength(137);
+    expect(task5Keys).toHaveLength(131);
     for (const language of LANGUAGES) {
       expect(task5Keys.every((key) => catalogs[language][key as keyof typeof catalogs.zh])).toBe(true);
     }

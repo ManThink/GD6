@@ -247,7 +247,7 @@ When `power_on` changes, the route manager is updated and W5500 power is switche
   "code": 200,
   "data": {
     "enabled": true,
-    "ssid": "LGW-Config",
+    "ssid": "GD6-5A53012A00000288",
     "password_set": true,
     "channel": 1,
     "max_connections": 4,
@@ -268,7 +268,7 @@ When `power_on` changes, the route manager is updated and W5500 power is switche
 | Field | Type | Rules |
 | --- | --- | --- |
 | `enabled` | boolean | Optional; the only Wi-Fi field with strict type checking |
-| `ssid` | string | Optional; a non-empty value updates the AP SSID, while an empty string retains the old value; the fixed `char[33]` buffer retains at most 32 bytes |
+| `ssid` | string | Optional backward-compatibility field; accepted but ignored, and cannot update the AP SSID |
 | `password` | string | SET-only; a non-empty value updates the AP password, while an empty string retains the old password; the fixed `char[65]` buffer retains at most 64 bytes |
 | `channel` | number | Optional; the RPC layer converts it directly to `uint8_t`; clients should use a valid Wi-Fi channel |
 | `max_connections` | number | Optional; the RPC layer converts it directly to `uint8_t`; clients should use a positive integer |
@@ -286,7 +286,6 @@ When `power_on` changes, the route manager is updated and W5500 power is switche
   "domain": "wifi",
   "data": {
     "enabled": true,
-    "ssid": "GD6-Field",
     "channel": 6,
     "max_connections": 4,
     "sta": {
@@ -304,7 +303,8 @@ When `power_on` changes, the route manager is updated and W5500 power is switche
 - AP configuration save failure or Wi-Fi start/stop failure: `500`.
 - Other fields have no uniform type or range rejection; clients should strictly send the types shown in the table.
 - An empty AP password does not clear the old password; send a non-empty new password to change it.
-- Before writing to disk, AP SET silently truncates the SSID and password to 32 and 64 bytes respectively, without returning `400`. These are byte limits, not Unicode character counts. An oversized UTF-8 value may be cut in the middle of a multibyte character, so clients must limit the encoded length.
+- The AP SSID is a read-only derived value. It is normally generated from the Gateway ID in `global_conf.json` as `GD6-{UPPERCASE_GATEWAY_ID}` and falls back to `LGW-Config` only when the Gateway ID is missing or invalid. The legacy top-level `ssid` field is accepted but ignored and cannot change the AP SSID.
+- Before writing to disk, AP SET silently truncates only the password to 64 bytes, without returning `400`. This is a byte limit, not a Unicode character count. An oversized UTF-8 value may be cut in the middle of a multibyte character, so clients must limit the encoded length.
 - The STA save function may write longer source text to the file, but GET and asynchronous runtime reconfiguration use `char[33]` and `char[65]` respectively. Readback and actual use are therefore still limited to 32/64 bytes and may differ from the file contents. Clients should apply safe 32/64-byte limits to both AP and STA values.
 - `sta` is not a safe field-level incremental object. Once a request contains `sta`, the firmware constructs the asynchronous reconfiguration parameters from request-side `enabled` and `ssid`. In particular, when `sta.ssid` is omitted or empty, the file may retain the old SSID, but the task running about 500 ms later still disconnects using an empty SSID and treats runtime STA as disabled. It will not connect even if `sta.enabled=true` is sent at the same time.
 - When submitting `sta`, clients should send the complete desired state: an explicit `sta.enabled`, a non-empty `sta.ssid` of no more than 32 bytes, and the non-empty `sta.password` to use. The password may be omitted to intentionally reuse the saved password, but only after confirming that the device already has the correct value. Do not perform incremental updates with objects containing only `sta.enabled` or only `sta.password`.

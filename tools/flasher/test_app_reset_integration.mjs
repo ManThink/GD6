@@ -4,16 +4,21 @@ import test from 'node:test';
 
 const appSource = await readFile(new URL('./app.js', import.meta.url), 'utf8');
 
-test('both loaders use the shared reset options without swallowing reset errors', () => {
+test('identify uses a plain loader while doFlash uses the watchdog wrapper', () => {
   assert.match(
     appSource,
-    /import\s+\{\s*createLoaderOptions\s*\}\s+from\s+['"]\.\/reset\.mjs['"];/,
+    /import\s+\{\s*createHardReset\s*,\s*createLoaderOptions\s*\}\s+from\s+['"]\.\/reset\.mjs['"];/,
   );
 
-  const loaderConstructions = appSource.match(
+  const plainLoaderConstructions = appSource.match(
     /new\s+ESPLoader\s*\(\s*createLoaderOptions\s*\(\s*\{/g,
   ) ?? [];
-  assert.equal(loaderConstructions.length, 2);
+  const watchdogLoaderConstructions = appSource.match(
+    /createTpl5010Loader\s*\(\s*ESPLoader\s*,\s*createLoaderOptions\s*\(\s*\{/g,
+  ) ?? [];
+
+  assert.equal(plainLoaderConstructions.length, 1);
+  assert.equal(watchdogLoaderConstructions.length, 1);
 
   assert.doesNotMatch(
     appSource,

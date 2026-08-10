@@ -53,7 +53,7 @@ export async function installApiFixture(page: Page, options: ApiFixtureOptions =
       chan_radios: [0, 0, 0, 0, 1, 1, 1, 1], uplink_driver: 'pktfwd',
     },
     ethernet: { is_dhcp: true, static_ip: '192.168.1.50', static_netmask: '255.255.255.0', static_gateway: '192.168.1.1', static_dns_main: '223.5.5.5', static_dns_backup: '114.114.114.114', power_on: true },
-    wifi: { enabled: true, ssid: 'LGW-Config', channel: 1, max_connections: 4, password_set: true, sta: { enabled: false, ssid: '', password_set: false } },
+    wifi: { enabled: true, ssid: 'GD6-5A53012A00000288', channel: 1, max_connections: 4, password_set: true, sta: { enabled: false, ssid: '', password_set: false } },
     cellular: { enabled: true, apn: 'cmnet', username: '', password_set: false, pin_set: false, priority: 'backup' },
     bridge: { enabled: true, broker_uri: 'mqtt://thinklink.manthink.cn:1883', client_id: '', username: 'mzwl', password_set: true, qos_up: 0, qos_dn: 0, keepalive: 60, clean_session: true, tls: { use_bundle: true, client_auth: false, ca_present: false, cert_present: false, key_present: false }, local_port_up: 1700, local_port_dn: 1701 },
     station: { effective_mode: 'direct', tc: { uri: '', trust_set: false, crt_set: false, key_set: false, auth: 'none' }, cups: { uri: '', trust_set: false, crt_set: false, key_set: false, auth: 'none' } },
@@ -78,7 +78,7 @@ export async function installApiFixture(page: Page, options: ApiFixtureOptions =
     if (key === 'GET /api/status') return json({
       system: { uptime_seconds: 8460, free_heap: 4712960, total_heap: 8388608, chip_model: 'ESP32-S3', sdk_version: 'v5.5', firmware: '1.4.2', build_date: '2026-07-02', model: 'GDI618' },
       ethernet: { connected: true, link_up: true, power_on: true, mac: '5a:53:01:2a:02:88', ip: '192.168.1.210', netmask: '255.255.255.0', gateway: '192.168.1.254', dns_main: '223.5.5.5', dns_backup: '114.114.114.114', is_dhcp: true, speed: '100M', duplex: 'FULL' },
-      wifi_ap: { started: true, ip: '192.168.4.1', ssid: 'LGW-Config', channel: 1, connected_stations: 1, sta_connected: false, sta_ssid: '', sta_ip: '', sta_rssi: 0 },
+      wifi_ap: { started: true, ip: '192.168.4.1', ssid: 'GD6-5A53012A00000288', channel: 1, connected_stations: 1, sta_connected: false, sta_ssid: '', sta_ip: '', sta_rssi: 0 },
       lora: { driver: db.lora.uplink_driver, running: true, connected: true, server_address: db.lora.server_address, serv_port_up: db.lora.serv_port_up, serv_port_down: db.lora.serv_port_down, gateway_id: db.lora.gateway_id, region: db.lora.region },
       spiffs: { total_bytes: 2424832, used_bytes: 431104 },
     });

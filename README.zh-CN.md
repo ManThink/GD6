@@ -206,7 +206,9 @@ cd frontend && npm run dev        # 本地 dev server（/api/* 经 vite proxy �
 
 设备启动后通过浏览器访问：
 - **以太网**：`http://<设备IP>`（从路由器 DHCP 获取）
-- **WiFi AP**：`http://192.168.4.1`（连接 `LGW-Config` 热点）
+- **WiFi AP**：`http://192.168.4.1`（默认 GatewayID `5a53012a00000288` 对应热点 `GD6-5A53012A00000288`）
+
+Soft-AP SSID 正常情况下由 `/spiffs/global_conf.json` 中的 `gateway_conf.gateway_ID` 生成，格式为 `GD6-{大写 GatewayID}`；仅当 GatewayID 缺失或无效时才回退为 `LGW-Config`。
 
 页面：系统概览、以太网、WiFi、LNS/LoRa 服务器、频段与射频、4G、远程 MQTT 配置、日志、固件升级、文件系统、用户管理。
 
@@ -237,7 +239,7 @@ cd frontend && npm run dev        # 本地 dev server（/api/* 经 vite proxy �
 |------|------|
 | `/spiffs/global_conf.json` | SX1302 射频参数 + 网关完整配置（含 `uplink_driver` 选择） |
 | `/spiffs/eth_config.json` | 以太网 DHCP / 静态 IP |
-| `/spiffs/wifi_ap.json` | WiFi AP（SSID/密码/信道/最大连接）+ STA 上行 |
+| `/spiffs/wifi_ap.json` | WiFi AP（密码/信道/最大连接）+ STA 上行；不包含 AP SSID |
 | `/spiffs/cellular_config.json` | 4G APN / 认证信息 / 优先级 |
 | `/spiffs/mqtt_bridge_config.json` | MQTT 桥 broker / 账号 / TLS / topic |
 | `/spiffs/remote_config.json` | 远程配置通道 broker / 账号 / TLS / topic |
@@ -251,7 +253,7 @@ cd frontend && npm run dev        # 本地 dev server（/api/* 经 vite proxy �
 | LoRa Server | `thinklink.manthink.cn:1770`（上/下行同口） |
 | 上行驱动 | `pktfwd`（可切 `station`） |
 | radio_0 / radio_1 中心频率 | 923.6 MHz / 924.4 MHz |
-| WiFi AP SSID / 密码 / IP | `LGW-Config` / `lgw12345678` / `192.168.4.1` |
+| WiFi AP SSID / 密码 / IP | `GD6-5A53012A00000288` / `lgw12345678` / `192.168.4.1` |
 | SX1302 SPI 频率 | 8 MHz（1–16 MHz 可配） |
 
 > 改完 `data/` 下默认配置后需 `uploadfs`；这些 JSON 同时也是恢复出厂的还原目标（内嵌进固件）。

@@ -90,6 +90,16 @@ docker compose up -d             # 构建并启动 flasher + Caddy
    同时烧录含 `global_conf.json` 的文件系统分区。
 5. 烧录后可切到「串口监视器」标签查看设备输出，回车发送指令。
 
+### GD6 外部看门狗
+
+- GD6 的 ESP32-S3 默认启用「GD6 外部看门狗喂狗」选项。烧录工具以 4Hz LEDC 驱动 GPIO39 的
+  TPL5010 DONE 信号，因此在擦除和写入 Flash 的阻塞期间仍可独立持续运行。
+- 非 ESP32-S3 芯片会自动跳过此功能；若其它 ESP32-S3 板卡也使用 GPIO39，请在烧录前手动取消勾选。
+- 喂狗初始化失败时，工具不会开始擦除或写入。正常烧录成功、用户中止及仍可通信的烧录失败，都会执行
+  喂狗清理和 hard reset。
+- 浏览器崩溃、强制关闭页面或 USB 意外拔出时无法保证清理；请给设备断电重启后再烧录。
+- 外部看门狗约 8 秒超时。波特率只影响 Stub 阶段的传输速度，不能替代喂狗。
+
 ## 分区烧录表
 
 烧录表含 5 行，偏移地址默认对齐本仓库 `partitions.csv`（8 MB 双 OTA 布局）：
@@ -139,15 +149,18 @@ docker compose up -d             # 构建并启动 flasher + Caddy
 
 按住开发板 **BOOT** 键，再点一下 **EN/RST**，进入下载模式后重试。
 
+如果是在浏览器崩溃、强制关闭页面或 USB 意外拔出后重试 GD6，请先给设备断电重启，再重新进入下载模式。
+
 ## 测试
 
 ```powershell
-node --test tools/flasher/test_flash_plan.mjs tools/flasher/test_full_image_selection.mjs tools/flasher/test_full_mode_integration.mjs tools/flasher/test_image_types.mjs tools/flasher/test_reset.mjs tools/flasher/test_app_reset_integration.mjs
+node --test tools/flasher/test_flash_plan.mjs tools/flasher/test_full_image_selection.mjs tools/flasher/test_full_mode_integration.mjs tools/flasher/test_image_types.mjs tools/flasher/test_reset.mjs tools/flasher/test_app_reset_integration.mjs tools/flasher/test_tpl5010_feed.mjs tools/flasher/test_app_watchdog_integration.mjs
 node --check tools/flasher/app.js
 node --check tools/flasher/admin.js
 node --check tools/flasher/flash-plan.mjs
 node --check tools/flasher/full-image-selection.mjs
 node --check tools/flasher/image-types.mjs
+node --check tools/flasher/tpl5010-feed.mjs
 python -m unittest scripts.test_build_regions -v
 
 cd tools/flasher

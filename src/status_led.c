@@ -14,8 +14,8 @@ static const char *TAG = "status_led";
 #define STATUS_LED_HEARTBEAT_ON_MS   1000   /* 慢闪：亮 1 s */
 #define STATUS_LED_HEARTBEAT_OFF_MS  1000   /* 慢闪：灭 1 s */
 
-/* 外部看门狗芯片踢狗信号接 GPIO39：空闲高电平，踢狗时拉低一个短脉冲再拉回高
- * （下降沿喂狗）。状态灯每次点亮顺带踢一次；整机死锁时心跳停 → 无人喂狗 →
+/* TPL5010 DONE 接 GPIO39：空闲高电平，保持低电平 50us 后拉高，以上升沿喂狗。
+ * 状态灯每次点亮顺带踢一次；整机死锁时心跳停 → 无人喂狗 →
  * 看门狗超时(≥8s)复位整机。 */
 #define WATCHDOG_GPIO            39
 #define WATCHDOG_IDLE_LEVEL      1     /* 空闲高电平 */
@@ -27,7 +27,7 @@ static esp_timer_handle_t s_hb_timer;
 static volatile led_mode_t s_mode = LED_MODE_HEARTBEAT;
 static volatile bool       s_hb_on = false;
 
-/* 踢一次外部看门狗：拉低 -> 维持脉冲 -> 拉回高（下降沿喂狗）。 */
+/* 踢一次外部看门狗：拉低 -> 维持脉冲 -> 拉回高（低到高上升沿喂狗）。 */
 static inline void watchdog_kick(void)
 {
     gpio_set_level(WATCHDOG_GPIO, !WATCHDOG_IDLE_LEVEL);  /* 拉低 */

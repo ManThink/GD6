@@ -16,13 +16,13 @@ esp_err_t wifi_ap_deinit(void);
 bool wifi_ap_is_started(void);
 esp_netif_t *wifi_ap_get_netif(void);
 
-/** Load config from /spiffs/wifi_ap.json. Out params may be NULL. */
+/** SSID 从 global_conf.json 的 GatewayID 生成；密码、信道和最大连接数从 wifi_ap.json 加载；输出参数可为 NULL。 */
 esp_err_t wifi_ap_config_load(char *ssid, size_t ssid_len,
                               char *password, size_t pw_len,
                               uint8_t *channel, uint8_t *max_conn);
 
-/** Save config and re-apply (restarts AP with new settings). */
-esp_err_t wifi_ap_config_save(const char *ssid, const char *password,
+/** 保存密码、信道和最大连接数，并使用 GatewayID 生成的 SSID 重新应用 AP。 */
+esp_err_t wifi_ap_config_save(const char *password,
                               uint8_t channel, uint8_t max_conn);
 
 /** 当前 WiFi 射频是否启用（true=已 start）。 */

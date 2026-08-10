@@ -1,7 +1,8 @@
 // ESP32 串口烧录工具 — WebSerial flasher built on esptool-js
 // ---------------------------------------------------------------
 import { listImages, getImage, apiBase, me, logout } from './api.js';
-import { createLoaderOptions } from './reset.mjs';
+import { createHardReset, createLoaderOptions } from './reset.mjs';
+import { createTpl5010Loader } from './tpl5010-feed.mjs';
 import { FLASH_MODES, FULL_IMAGE_SIZE, createFlashPlan } from './flash-plan.mjs';
 import {
   beginFullImageSelection,
@@ -21,7 +22,7 @@ const I18N = {
     p_none:'尚未选择串口', c_chip:'芯片信息', k_chip:'芯片型号', k_mac:'MAC 地址', k_flash:'Flash 容量',
     k_crystal:'晶振', k_feat:'特性', dash_connect:'连接后读取',
     c_flash:'镜像烧录', mode_full:'完全烧录', mode_partition:'分区烧录', full_image:'Region 完整镜像', full_select:'选择完整镜像…', full_none:'无可用完整镜像', full_warning:'将擦除整片 8MB Flash，包括 NVS 和旧配置。', full_exact:'完整镜像必须恰好为 8MiB。', b_preset:'默认偏移', th_part:'分区', th_addr:'偏移地址', th_file:'镜像文件', th_size:'大小',
-    choose:'从后端选择镜像…', b_refresh:'刷新列表', sel_ph:'选择镜像…', sel_loading:'加载中…', sel_err:'无可用文件', o_size:'Flash 大小', keep:'保持', o_compress:'压缩传输', o_erase:'烧录前整片擦除',
+    choose:'从后端选择镜像…', b_refresh:'刷新列表', sel_ph:'选择镜像…', sel_loading:'加载中…', sel_err:'无可用文件', o_size:'Flash 大小', keep:'保持', o_compress:'压缩传输', o_watchdog_feed:'GD6 外部看门狗喂狗', o_erase:'烧录前整片擦除',
     b_flash:'开始烧录', b_stop:'中止', tab_log:'日志', tab_mon:'串口监视器',
     b_mon_start:'连接', b_mon_stop:'断开', log_empty:'操作日志将显示在这里',
     mon_empty:'点击「连接」开始查看设备串口输出', pg_label:'进度',
@@ -39,6 +40,7 @@ const I18N = {
     msg_gw_start:'烧录完成，开始通过串口写入 GatewayID…', msg_gw_wait_cli:'等待设备 debug CLI 就绪…',
     msg_gw_auth:'发送 auth…', msg_gw_set:'发送 set gw…', msg_gw_ok:'✓ GatewayID 已写入，设备将自动重启',
     msg_gw_fail:'写入 GatewayID 失败', msg_gw_timeout:'等待设备响应超时',
+    msg_watchdog_unsupported:'GD6 外部看门狗喂狗不支持当前芯片，已跳过', msg_watchdog_init_fail:'GD6 外部看门狗初始化失败', msg_power_cycle_required:'请断电重启设备后再试',
   },
   en: {
     app_name:'ESP Serial Flasher', nav_admin:'Console', st_idle:'Disconnected', st_conn:'Connected', st_busy:'Working…', st_err:'Error',
@@ -48,7 +50,7 @@ const I18N = {
     p_none:'No port selected', c_chip:'Chip info', k_chip:'Chip', k_mac:'MAC address', k_flash:'Flash size',
     k_crystal:'Crystal', k_feat:'Features', dash_connect:'Read after connect',
     c_flash:'Flash images', mode_full:'Full image', mode_partition:'Partitions', full_image:'Region full image', full_select:'Select a full image…', full_none:'No full images available', full_warning:'Erases the entire 8MB flash, including NVS and previous configuration.', full_exact:'The full image must be exactly 8MiB.', b_preset:'Default offsets', th_part:'Partition', th_addr:'Offset', th_file:'Image file', th_size:'Size',
-    choose:'Choose from backend…', b_refresh:'Refresh list', sel_ph:'Select image…', sel_loading:'Loading…', sel_err:'No files', o_size:'Flash size', keep:'keep', o_compress:'Compress', o_erase:'Erase all before flash',
+    choose:'Choose from backend…', b_refresh:'Refresh list', sel_ph:'Select image…', sel_loading:'Loading…', sel_err:'No files', o_size:'Flash size', keep:'keep', o_compress:'Compress', o_watchdog_feed:'Feed GD6 external watchdog', o_erase:'Erase all before flash',
     b_flash:'Flash', b_stop:'Abort', tab_log:'Log', tab_mon:'Serial monitor',
     b_mon_start:'Connect', b_mon_stop:'Disconnect', log_empty:'Operation log appears here',
     mon_empty:'Click “Connect” to view device serial output', pg_label:'Progress',
@@ -65,6 +67,7 @@ const I18N = {
     msg_gw_start:'Flash done — writing GatewayID over serial…', msg_gw_wait_cli:'Waiting for debug CLI…',
     msg_gw_auth:'Sending auth…', msg_gw_set:'Sending set gw…', msg_gw_ok:'✓ GatewayID written; device will reboot',
     msg_gw_fail:'Failed to write GatewayID', msg_gw_timeout:'Timed out waiting for device response',
+    msg_watchdog_unsupported:'GD6 external watchdog feed is unsupported on this chip; skipped', msg_watchdog_init_fail:'Failed to initialize GD6 external watchdog feed', msg_power_cycle_required:'Power-cycle the device before trying again',
   }
 };
 let lang = localStorage.getItem('esp_lang') || 'zh';
@@ -102,8 +105,47 @@ let portRef=null;        // SerialPort
 let chipReady=false;     // identified
 let busy=false;
 let abortFlag=false;
+let activeOperation=null;
 let activeTransport=null;
+let activeFlashLoader=null;
 let monitoring=false, monReader=null, monWriter=null, monClosing=false;
+
+// ---------- operation coordination ----------
+function createOperationContext(){
+  return {
+    aborted:false,
+    abortResetAttempted:false,
+    abortResetSucceeded:false,
+    abortResetError:null,
+    abortResetPromise:null,
+  };
+}
+function startAbortReset(operation, transport, resetTransport){
+  if(!operation || !transport || operation.abortResetPromise) return operation?.abortResetPromise||null;
+  operation.abortResetAttempted=true;
+  let settleReset;
+  operation.abortResetPromise=new Promise(resolve=>{ settleReset=resolve; });
+  (async()=>{
+    try{
+      await resetTransport(transport);
+      operation.abortResetSucceeded=true;
+    }catch(error){
+      operation.abortResetError=error;
+    }finally{
+      try{ await transport.disconnect(); }catch(error){}
+      settleReset();
+    }
+  })();
+  return operation.abortResetPromise;
+}
+async function waitForAbortReset(operation){
+  if(operation?.abortResetPromise) await operation.abortResetPromise;
+  return {
+    attempted:operation?.abortResetAttempted===true,
+    succeeded:operation?.abortResetSucceeded===true,
+    error:operation?.abortResetError||null,
+  };
+}
 
 // ---------- helpers ----------
 function el(tag, cls, html){ const e=document.createElement(tag); if(cls)e.className=cls; if(html!=null)e.innerHTML=html; return e; }
@@ -169,6 +211,14 @@ function resetChipCells(){
   setChipCell('i-chip', t('dash_connect')); $('#i-chip').classList.add('empty');
   ['i-mac','i-flash'].forEach(id=>{ const e=$('#'+id); e.textContent='—'; e.classList.add('empty'); });
   $('#chip-sub').textContent='—';
+}
+function chipSupportsWatchdogFeed() {
+  return /ESP32-S3/i.test(chip.name || chip.desc || '');
+}
+function syncWatchdogFeedUi() {
+  const option = $('#opt-watchdog-feed');
+  if (!option) return;
+  option.disabled = busy || (chipReady && !chipSupportsWatchdogFeed());
 }
 
 // ---------- status ----------
@@ -388,6 +438,8 @@ function setPortLine(name, active){
 
 async function identify(){
   if(busy) return;
+  const operation=createOperationContext();
+  activeOperation=operation;
   setBusy(true); setStatus('busy'); abortFlag=false;
   resetChipCells();
   logLine(t('msg_connected'),'cmd');
@@ -402,22 +454,47 @@ async function identify(){
       terminal: espTerminal,
     }));
     const chipName = await loader.main();
+    if(operation.aborted) throw new Error('__abort__');
     chip.name = (loader.chip && loader.chip.CHIP_NAME) || chipName || '';
     if(chip.name){ $('#chip-sub').textContent=chip.name; }
     await tryFlashSize(loader);
+    if(operation.aborted) throw new Error('__abort__');
     adjustBootloaderOffset(chip.name||chip.desc);
     chipReady=true;
+    syncWatchdogFeedUi();
+    if($('#opt-watchdog-feed')?.checked && !chipSupportsWatchdogFeed()){
+      logLine(t('msg_watchdog_unsupported'),'warn');
+    }
     setStatus('connected');
     logLine('✓ '+(chip.desc||chip.name||'chip')+' ready','ok');
   }catch(err){
-    chipReady=false; setStatus('error');
-    logLine('Connect failed: '+(err && err.message || err),'err');
-    logLine('Tip: hold BOOT (and tap EN/RST) to force download mode, then retry.','dim');
+    const msg=(err && err.message)||String(err);
+    const userAborted=operation.aborted || (activeOperation===operation && abortFlag) || msg==='__abort__';
+    chipReady=false;
+    if(userAborted){
+      const abortReset=await waitForAbortReset(operation);
+      logLine(t('msg_aborted'),'warn');
+      setStatus('connected');
+      if(abortReset.attempted && !abortReset.succeeded){
+        logLine(t('msg_power_cycle_required'),'warn');
+      }
+    }else{
+      setStatus('error');
+      logLine('Connect failed: '+msg,'err');
+      logLine('Tip: hold BOOT (and tap EN/RST) to force download mode, then retry.','dim');
+    }
   }finally{
-    try{ await activeTransport?.disconnect(); }catch(e){}
-    activeTransport=null;
-    setBusy(false);
-    updateFlashBtn();
+    await waitForAbortReset(operation);
+    if(activeOperation===operation){
+      const finalTransport=activeTransport;
+      activeTransport=null;
+      try{ await finalTransport?.disconnect(); }catch(e){}
+      if(activeOperation===operation){
+        activeOperation=null;
+        setBusy(false);
+        updateFlashBtn();
+      }
+    }
   }
 }
 async function tryFlashSize(loader){
@@ -448,6 +525,7 @@ async function doDisconnect(){
   if(monitoring) await stopMonitor();
   try{ await activeTransport?.disconnect(); }catch(e){}
   activeTransport=null; portRef=null; chipReady=false;
+  syncWatchdogFeedUi();
   setPortLine(t('p_none'), false);
   $('#btn-connect').querySelector('span').textContent=t('b_connect');
   resetChipCells(); setStatus('idle'); updateFlashBtn();
@@ -485,27 +563,33 @@ async function doFlash(){
   }
   flashList=plan.entries;
 
+  const operation=createOperationContext();
+  activeOperation=operation;
   setBusy(true); setStatus('busy'); abortFlag=false;
   showProgress(true); setProgress(0,''); indet(true);
   logLine('— '+t('msg_flash_start'),'cmd');
   flashList.forEach(f=>logLine(`  ${f.addrStr.padEnd(10)} ${f.name}  (${fmtBytes(f.size)})`,'dim'));
 
   const baud=parseInt($('#baud').value,10);
+  const feedEnabled = $('#opt-watchdog-feed')?.checked === true;
   let transport;
+  let loader;
   try{
     transport=new Transport(portRef, true);
     activeTransport=transport;
-    const loader = new ESPLoader(createLoaderOptions({
-      transport,
-      baudrate: baud,
-      terminal: espTerminal,
-    }));
+    loader = createTpl5010Loader(
+      ESPLoader,
+      createLoaderOptions({ transport, baudrate: baud, terminal: espTerminal }),
+      { enabled: feedEnabled },
+    );
+    activeFlashLoader = loader;
     await loader.main();
-    if(abortFlag) throw new Error('__abort__');
+    if(operation.aborted) throw new Error('__abort__');
 
     if(plan.eraseAll){
       logLine(t('msg_erasing'),'cmd'); indet(true); setProgress(null,'erase');
       await loader.eraseFlash();
+      if(operation.aborted) throw new Error('__abort__');
     }
 
     const opts={
@@ -519,31 +603,84 @@ async function doFlash(){
     };
     indet(false);
     await loader.writeFlash(opts);
-    if(abortFlag) throw new Error('__abort__');
+    if(operation.aborted) throw new Error('__abort__');
 
     setProgress(100,''); markRowBar(null);
-    await loader.after('hard_reset');
+    try{
+      await loader.stopTpl5010Feed();
+    }catch(stopError){
+      logLine('Watchdog feed cleanup failed: '+(stopError?.message||stopError),'warn');
+    }
+    if(operation.aborted) throw new Error('__abort__');
+    if(activeTransport===transport) activeTransport=null;
+    startAbortReset(operation, transport, async()=>{
+      await loader.after('hard_reset');
+    });
+    const successfulReset=await waitForAbortReset(operation);
+    if(successfulReset.error){
+      logLine(t('msg_power_cycle_required')+': '+(successfulReset.error?.message||successfulReset.error),'warn');
+      throw successfulReset.error;
+    }
+    if(operation.aborted) throw new Error('__abort__');
     logLine(t('msg_flash_done'),'ok');
 
-    /* esptool transport 必须先关掉，才能用 WebSerial 打开 115200 做 CLI */
-    try{ await activeTransport?.disconnect(); }catch(e){}
-    activeTransport=null;
-
+    /* reset Promise 已断开 esptool transport，可以用 WebSerial 打开 115200 做 CLI */
     if($('#opt-write-gw')?.checked){
       await writeGatewayIdAfterFlash();
     }
     setStatus('connected');
   }catch(err){
     const msg=(err && err.message)||String(err);
-    if(msg==='__abort__'){ logLine(t('msg_aborted'),'warn'); setStatus('connected'); }
-    else { logLine('Flash failed: '+msg,'err'); setStatus('error'); }
+    const userAborted=operation.aborted || (activeOperation===operation && abortFlag) || msg==='__abort__';
+    if(userAborted){
+      const abortReset=await waitForAbortReset(operation);
+      logLine(t('msg_aborted'),'warn');
+      setStatus('connected');
+      if(!abortReset.succeeded){
+        logLine(t('msg_power_cycle_required'),'warn');
+      }
+    }else if(err?.code === 'TPL5010_FEED_INIT_FAILED'){
+      logLine(t('msg_watchdog_init_fail')+': '+msg,'err');
+      setStatus('error');
+    }else{
+      logLine('Flash failed: '+msg,'err');
+      setStatus('error');
+    }
+
+    if(loader?.tpl5010FeedAttempted && !userAborted){
+      try{
+        await loader.stopTpl5010Feed();
+      }catch(stopError){
+        logLine('Watchdog feed cleanup failed: '+(stopError?.message||stopError),'warn');
+      }
+      let startedRecoveryReset=false;
+      if(!operation.abortResetPromise){
+        if(activeTransport===transport) activeTransport=null;
+        startAbortReset(operation, transport, async()=>{
+          await createHardReset(transport).reset();
+        });
+        startedRecoveryReset=true;
+      }
+      const recoveryReset=await waitForAbortReset(operation);
+      if(startedRecoveryReset && recoveryReset.error){
+        logLine(t('msg_power_cycle_required')+': '+(recoveryReset.error?.message||recoveryReset.error),'warn');
+      }
+    }
   }finally{
-    try{ await activeTransport?.disconnect(); }catch(e){}
-    activeTransport=null;
-    clearRowBars();
-    setBusy(false);
-    setTimeout(()=>showProgress(false), 1200);
-    updateFlashBtn();
+    await waitForAbortReset(operation);
+    if(activeOperation===operation){
+      const finalTransport=activeTransport;
+      activeTransport=null;
+      activeFlashLoader=null;
+      try{ await finalTransport?.disconnect(); }catch(e){}
+      if(activeOperation===operation){
+        activeOperation=null;
+        clearRowBars();
+        setBusy(false);
+        setTimeout(()=>showProgress(false), 1200);
+        updateFlashBtn();
+      }
+    }
   }
 }
 
@@ -720,13 +857,31 @@ function clearRowBars(){ ftable.querySelectorAll('.frow').forEach(r=>{ r.classLi
 async function doStop(){
   if(!busy) return;
   abortFlag=true;
+  const transport=activeTransport;
+  const operation=activeOperation;
   logLine(t('msg_aborting'),'warn');
-  try{ await activeTransport?.disconnect(); }catch(e){}  // force-break the in-flight operation
+  if(!operation) return;
+  operation.aborted=true;
+  let startedReset=false;
+  if(transport && !operation.abortResetPromise){
+    activeTransport=null;
+    startAbortReset(
+      operation,
+      transport,
+      currentTransport=>createHardReset(currentTransport).reset(),
+    );
+    startedReset=true;
+  }
+  const abortReset=await waitForAbortReset(operation);
+  if(startedReset && abortReset.error){
+    logLine(t('msg_power_cycle_required')+': '+(abortReset.error?.message||abortReset.error),'warn');
+  }
 }
 
 // ---------- busy state ----------
 function setBusy(b){
   busy=b;
+  syncWatchdogFeedUi();
   $('#btn-connect').disabled=b;
   $('#btn-refresh').disabled=b;
   $('#btn-flash').disabled = b || !chipReady;

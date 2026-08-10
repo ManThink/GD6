@@ -88,7 +88,7 @@ describe('OverviewPage', () => {
     expect(screen.getByText('18%')).toBeInTheDocument();
     expect(screen.getByText('thinklink.manthink.cn')).toBeInTheDocument();
     expect(screen.getByText('192.168.1.210')).toBeInTheDocument();
-    expect(screen.getByText(/LGW-Config/)).toBeInTheDocument();
+    expect(screen.getByText(/GD6-5A53012A00000288/)).toBeInTheDocument();
     expect(screen.getByText(/当前仍在使用出厂默认密码/)).toBeInTheDocument();
     expect(container.querySelectorAll('.wc-quick-item svg[data-icon]')).toHaveLength(4);
     expect(container.querySelector('.card-header [data-icon="chip"]')).toBeInTheDocument();

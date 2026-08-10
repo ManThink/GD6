@@ -207,7 +207,9 @@ cd frontend && npm run dev        # Local dev server (/api/* is forwarded to the
 After the device starts, open it in a browser:
 
 - **Ethernet**: `http://<device-IP>`, assigned by the router through DHCP
-- **WiFi AP**: `http://192.168.4.1`, after connecting to the `LGW-Config` access point
+- **WiFi AP**: `http://192.168.4.1`; with the default Gateway ID `5a53012a00000288`, connect to the `GD6-5A53012A00000288` access point
+
+The Soft-AP SSID is normally derived from `gateway_conf.gateway_ID` in `/spiffs/global_conf.json` and formatted as `GD6-{UPPERCASE_GATEWAY_ID}`. It falls back to `LGW-Config` only when the Gateway ID is missing or invalid.
 
 Pages include System Overview, Ethernet, WiFi, LNS/LoRa Server, Band and Radio, 4G, Remote MQTT Configuration, Logs, Firmware Upgrade, File System, and User Management.
 
@@ -238,7 +240,7 @@ Pages include System Overview, Ethernet, WiFi, LNS/LoRa Server, Band and Radio, 
 |------|-------------|
 | `/spiffs/global_conf.json` | SX1302 radio parameters and complete gateway configuration, including `uplink_driver` selection |
 | `/spiffs/eth_config.json` | Ethernet DHCP / static IP |
-| `/spiffs/wifi_ap.json` | WiFi AP (SSID/password/channel/maximum connections) + STA uplink |
+| `/spiffs/wifi_ap.json` | WiFi AP (password/channel/maximum connections) + STA uplink; does not contain the AP SSID |
 | `/spiffs/cellular_config.json` | 4G APN / credentials / priority |
 | `/spiffs/mqtt_bridge_config.json` | MQTT bridge broker / account / TLS / topic |
 | `/spiffs/remote_config.json` | Remote-configuration channel broker / account / TLS / topic |
@@ -252,7 +254,7 @@ Pages include System Overview, Ethernet, WiFi, LNS/LoRa Server, Band and Radio, 
 | LoRa Server | `thinklink.manthink.cn:1770`, same port for uplink and downlink |
 | Uplink driver | `pktfwd`, switchable to `station` |
 | radio_0 / radio_1 center frequencies | 923.6 MHz / 924.4 MHz |
-| WiFi AP SSID / password / IP | `LGW-Config` / `lgw12345678` / `192.168.4.1` |
+| WiFi AP SSID / password / IP | `GD6-5A53012A00000288` / `lgw12345678` / `192.168.4.1` |
 | SX1302 SPI frequency | 8 MHz, configurable from 1 to 16 MHz |
 
 > After changing defaults under `data/`, run `uploadfs`. These JSON files are also the restoration targets for factory reset and are embedded in the firmware.

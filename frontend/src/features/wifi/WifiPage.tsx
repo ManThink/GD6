@@ -10,15 +10,13 @@ import { useToast } from '../../components/Toast';
 import { useAsyncResource, type AsyncResourceState } from '../../hooks/useAsyncResource';
 import { useI18n } from '../../i18n/I18nProvider';
 import { SharedGatewayStatus } from '../network/SharedGatewayStatus';
-import { recommendedSsid } from '../network/validation';
 
 type WifiMode = 'ap' | 'sta';
-type WifiErrorKey = 'ssid' | 'password' | 'staSsid' | 'staPassword';
+type WifiErrorKey = 'password' | 'staSsid' | 'staPassword';
 type WifiErrors = Partial<Record<WifiErrorKey, string>>;
 
 interface WifiForm {
   enabled: boolean;
-  ssid: string;
   password: string;
   channel: number;
   maxConnections: number;
@@ -67,7 +65,6 @@ function WifiConfiguration({ initialConfig }: { initialConfig: WifiConfig }) {
   const [mode, setModeState] = useState<WifiMode>(initialConfig.sta.enabled ? 'sta' : 'ap');
   const [form, setForm] = useState<WifiForm>({
     enabled: initialConfig.enabled,
-    ssid: initialConfig.ssid,
     password: '',
     channel: initialConfig.channel,
     maxConnections: initialConfig.max_connections,
@@ -86,8 +83,6 @@ function WifiConfiguration({ initialConfig }: { initialConfig: WifiConfig }) {
     { enabled: mode === 'sta' && scanStarted, isEmpty: (networks) => networks.length === 0, timeoutMs: 15_000 },
   );
 
-  const recommendation = recommendedSsid(status?.lora.gateway_id ?? '');
-  const factorySsid = form.ssid === 'LGW-Config' && recommendation;
   const staStatus = status?.wifi_ap;
 
   const setMode = (next: WifiMode) => {
@@ -98,7 +93,6 @@ function WifiConfiguration({ initialConfig }: { initialConfig: WifiConfig }) {
   const update = <K extends keyof WifiForm>(key: K, value: WifiForm[K]) => {
     setForm((current) => ({ ...current, [key]: value }));
     const errorKey: Partial<Record<keyof WifiForm, WifiErrorKey>> = {
-      ssid: 'ssid',
       password: 'password',
       staSsid: 'staSsid',
       staPassword: 'staPassword',
@@ -118,16 +112,8 @@ function WifiConfiguration({ initialConfig }: { initialConfig: WifiConfig }) {
     pushToast({ kind: 'info', title: t('wifi.joined'), message: t('wifi.joinedMessage') });
   };
 
-  const fillRecommendation = () => {
-    if (!recommendation) return;
-    setMode('ap');
-    update('ssid', recommendation);
-    pushToast({ kind: 'info', title: t('wifi.recommendedFilled'), message: recommendation });
-  };
-
   const validate = (): WifiErrors => {
     const next: WifiErrors = {};
-    if (!form.ssid.trim()) next.ssid = t('wifi.hotspotSsidRequired');
     if (form.password && form.password.length < 8) next.password = t('validation.passwordTooShort');
     if (mode === 'sta' && !form.staSsid.trim()) next.staSsid = t('wifi.uplinkSsidRequired');
     if (form.staPassword && form.staPassword.length < 8) next.staPassword = t('validation.passwordTooShort');
@@ -156,7 +142,6 @@ function WifiConfiguration({ initialConfig }: { initialConfig: WifiConfig }) {
     };
     const body: WifiUpdate = {
       enabled: form.enabled,
-      ssid: form.ssid,
       channel: form.channel,
       max_connections: form.maxConnections,
       sta,
@@ -168,7 +153,7 @@ function WifiConfiguration({ initialConfig }: { initialConfig: WifiConfig }) {
       await api.putWifi(body);
       const saved: WifiConfig = {
         enabled: form.enabled,
-        ssid: form.ssid,
+        ssid: snapshot.ssid,
         channel: form.channel,
         max_connections: form.maxConnections,
         password_set: snapshot.password_set || Boolean(form.password),
@@ -197,7 +182,6 @@ function WifiConfiguration({ initialConfig }: { initialConfig: WifiConfig }) {
     setModeState(snapshot.sta.enabled ? 'sta' : 'ap');
     setForm({
       enabled: snapshot.enabled,
-      ssid: snapshot.ssid,
       password: '',
       channel: snapshot.channel,
       maxConnections: snapshot.max_connections,
@@ -246,13 +230,6 @@ function WifiConfiguration({ initialConfig }: { initialConfig: WifiConfig }) {
 
   return (
     <>
-      {factorySsid ? (
-        <div className="wc-callout warn wifi-factory-warning" role="alert">
-          <Icon name="alert" />
-          <span><strong>{t('wifi.factoryTitle')}</strong> {t('wifi.factoryMessage')} <span className="mono">{recommendation}</span></span>
-          <button className="wc-btn ghost sm" type="button" disabled={saving} onClick={fillRecommendation}>{t('wifi.useRecommended')}</button>
-        </div>
-      ) : null}
       <div className="gd-split even wifi-layout">
         <Card
           title={<span className="card-title-content"><Icon name="wifi" />{t('wifi.mode')}</span>}
@@ -266,8 +243,8 @@ function WifiConfiguration({ initialConfig }: { initialConfig: WifiConfig }) {
 
           {mode === 'ap' ? (
             <div className="wc-form4 wifi-mode-form">
-              <Field id="wifi-ap-ssid" label={t('wifi.hotspotSsid')} required className="span2" error={errors.ssid} hint={recommendation ? `${t('wifi.recommendation')} ${recommendation}` : undefined}>
-                <input className="wc-input" maxLength={32} value={form.ssid} disabled={saving} onChange={(event) => update('ssid', event.currentTarget.value)} />
+              <Field id="wifi-ap-ssid" label={t('wifi.hotspotSsid')} className="span2">
+                <input className="wc-input" value={snapshot.ssid} readOnly />
               </Field>
               <Field id="wifi-ap-password" label={t('wifi.hotspotPassword')} className="span2" error={errors.password} hint={snapshot.password_set ? t('wifi.passwordKeep') : t('wifi.passwordMinimum')}>
                 <input className="wc-input" type="password" maxLength={63} value={form.password} placeholder={snapshot.password_set ? '••••••••' : ''} disabled={saving} onChange={(event) => update('password', event.currentTarget.value)} />

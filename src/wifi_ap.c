@@ -1,5 +1,6 @@
 #include "wifi_ap.h"
 
+#include <stdbool.h>
 #include <string.h>
 #include <stdlib.h>
 
@@ -35,6 +36,9 @@ static volatile bool       s_wifi_enabled   = true;
 #define WIFI_AP_DEFAULT_PASSWORD     "lgw12345678"
 #define WIFI_AP_DEFAULT_CHANNEL      1
 #define WIFI_AP_DEFAULT_MAX_CONN     4
+#define WIFI_AP_GATEWAY_ID_LEN       16
+#define WIFI_AP_SSID_PREFIX          "GD6-"
+#define WIFI_AP_GENERATED_SSID_LEN   20
 
 #define WIFI_AP_IP                   "192.168.4.1"
 #define WIFI_AP_NETMASK              "255.255.255.0"
@@ -91,10 +95,58 @@ static void sta_got_ip_cb(void *arg, esp_event_base_t base, int32_t id, void *da
     s_sta_connected = true;
 }
 
-/* ---- load config from /spiffs/wifi_ap.json ---- */
-static bool load_config_from_file(char *ssid, size_t ssid_len,
-                                  char *password, size_t pw_len,
-                                  uint8_t *channel, uint8_t *max_conn)
+static bool format_ap_ssid(const char *gateway_id, char *ssid, size_t ssid_len)
+{
+    if (!gateway_id || !ssid || ssid_len <= WIFI_AP_GENERATED_SSID_LEN ||
+        strlen(gateway_id) != WIFI_AP_GATEWAY_ID_LEN) {
+        return false;
+    }
+
+    for (size_t i = 0; i < WIFI_AP_GATEWAY_ID_LEN; ++i) {
+        char ch = gateway_id[i];
+        if (!((ch >= '0' && ch <= '9') ||
+              (ch >= 'a' && ch <= 'f') ||
+              (ch >= 'A' && ch <= 'F'))) {
+            return false;
+        }
+    }
+
+    memcpy(ssid, WIFI_AP_SSID_PREFIX, sizeof(WIFI_AP_SSID_PREFIX) - 1);
+    for (size_t i = 0; i < WIFI_AP_GATEWAY_ID_LEN; ++i) {
+        char ch = gateway_id[i];
+        ssid[sizeof(WIFI_AP_SSID_PREFIX) - 1 + i] =
+            (ch >= 'a' && ch <= 'f') ? (char)(ch - ('a' - 'A')) : ch;
+    }
+    ssid[WIFI_AP_GENERATED_SSID_LEN] = '\0';
+    return true;
+}
+
+static bool load_ap_ssid_from_gateway_id(char *ssid, size_t ssid_len)
+{
+    JSON_Value *root = json_parse_file_with_comments("/spiffs/global_conf.json");
+    if (!root) return false;
+
+    JSON_Object *object = json_value_get_object(root);
+    JSON_Object *gateway = object ? json_object_get_object(object, "gateway_conf") : NULL;
+    const char *gateway_id = gateway ? json_object_get_string(gateway, "gateway_ID") : NULL;
+    bool ok = format_ap_ssid(gateway_id, ssid, ssid_len);
+    json_value_free(root);
+    return ok;
+}
+
+static void generate_ap_ssid(char *ssid, size_t ssid_len)
+{
+    if (!ssid || ssid_len == 0) return;
+    if (load_ap_ssid_from_gateway_id(ssid, ssid_len)) return;
+
+    strncpy(ssid, WIFI_AP_DEFAULT_SSID, ssid_len - 1);
+    ssid[ssid_len - 1] = '\0';
+    ESP_LOGE(TAG, "gateway_ID missing or invalid; using fallback AP SSID");
+}
+
+/* ---- load AP settings from /spiffs/wifi_ap.json ---- */
+static bool load_ap_settings_from_file(char *password, size_t pw_len,
+                                       uint8_t *channel, uint8_t *max_conn)
 {
     JSON_Value *root = json_parse_file("/spiffs/wifi_ap.json");
     if (!root) return false;
@@ -105,11 +157,8 @@ static bool load_config_from_file(char *ssid, size_t ssid_len,
     JSON_Object *ap = json_object_get_object(obj, "wifi_ap");
     if (!ap) { json_value_free(root); return false; }
 
-    const char *s = json_object_get_string(ap, "ssid");
-    if (s && ssid)      strncpy(ssid, s, ssid_len - 1);
-
-    s = json_object_get_string(ap, "password");
-    if (s && password)  strncpy(password, s, pw_len - 1);
+    const char *s = json_object_get_string(ap, "password");
+    if (s && password && pw_len) strncpy(password, s, pw_len - 1);
 
     double d = json_object_get_number(ap, "channel");
     if (channel) *channel = (d > 0 && d <= 13) ? (uint8_t)d : WIFI_AP_DEFAULT_CHANNEL;
@@ -150,12 +199,12 @@ esp_err_t wifi_ap_init(void)
     if (!s_ap_event_grp) return ESP_ERR_NO_MEM;
 
     /* 1. Load config (SPIFFS may not be mounted yet — use defaults) */
-    char ssid[33]     = WIFI_AP_DEFAULT_SSID;
+    char ssid[33]     = {0};
     char password[65] = WIFI_AP_DEFAULT_PASSWORD;
     uint8_t channel   = WIFI_AP_DEFAULT_CHANNEL;
     uint8_t max_conn  = WIFI_AP_DEFAULT_MAX_CONN;
-    load_config_from_file(ssid, sizeof(ssid), password, sizeof(password),
-                          &channel, &max_conn);
+    generate_ap_ssid(ssid, sizeof(ssid));
+    load_ap_settings_from_file(password, sizeof(password), &channel, &max_conn);
 
     /* 2. Create AP + STA netifs */
     s_ap_netif = esp_netif_create_default_wifi_ap();
@@ -312,12 +361,12 @@ esp_err_t wifi_ap_config_load(char *ssid, size_t ssid_len,
                               char *password, size_t pw_len,
                               uint8_t *channel, uint8_t *max_conn)
 {
-    if (ssid)       ssid[0]     = '\0';
-    if (password)   password[0] = '\0';
-    if (channel)    *channel    = WIFI_AP_DEFAULT_CHANNEL;
-    if (max_conn)   *max_conn   = WIFI_AP_DEFAULT_MAX_CONN;
+    if (ssid && ssid_len) generate_ap_ssid(ssid, ssid_len);
+    if (password && pw_len) password[0] = '\0';
+    if (channel) *channel = WIFI_AP_DEFAULT_CHANNEL;
+    if (max_conn) *max_conn = WIFI_AP_DEFAULT_MAX_CONN;
 
-    if (!load_config_from_file(ssid, ssid_len, password, pw_len, channel, max_conn)) {
+    if (!load_ap_settings_from_file(password, pw_len, channel, max_conn)) {
         ESP_LOGW(TAG, "config file missing, using defaults");
     }
     return ESP_OK;
@@ -325,7 +374,6 @@ esp_err_t wifi_ap_config_load(char *ssid, size_t ssid_len,
 
 /* Parameters carried into the deferred reapply task. */
 typedef struct {
-    char    ssid[33];
     char    password[65];
     uint8_t channel;
     uint8_t max_conn;
@@ -340,8 +388,11 @@ static void ap_reapply_task(void *arg)
 
     esp_wifi_stop();
 
+    char ssid[33] = {0};
+    generate_ap_ssid(ssid, sizeof(ssid));
+
     wifi_config_t ap_cfg = {0};
-    strncpy((char *)ap_cfg.ap.ssid,     a->ssid,     sizeof(ap_cfg.ap.ssid)     - 1);
+    strncpy((char *)ap_cfg.ap.ssid,     ssid,        sizeof(ap_cfg.ap.ssid)     - 1);
     strncpy((char *)ap_cfg.ap.password, a->password, sizeof(ap_cfg.ap.password) - 1);
     ap_cfg.ap.channel        = a->channel;
     ap_cfg.ap.max_connection = a->max_conn;
@@ -362,14 +413,14 @@ static void ap_reapply_task(void *arg)
         ESP_LOGE(TAG, "deferred esp_wifi_start: %s", esp_err_to_name(err));
         goto done;
     }
-    ESP_LOGI(TAG, "WiFi AP config applied: SSID=%s channel=%d", a->ssid, a->channel);
+    ESP_LOGI(TAG, "WiFi AP config applied: SSID=%s channel=%d", ssid, a->channel);
 
 done:
     free(a);
     vTaskDelete(NULL);
 }
 
-esp_err_t wifi_ap_config_save(const char *ssid, const char *password,
+esp_err_t wifi_ap_config_save(const char *password,
                               uint8_t channel, uint8_t max_conn)
 {
     /* Read existing file so we PRESERVE the wifi_sta section (and any other
@@ -387,7 +438,7 @@ esp_err_t wifi_ap_config_save(const char *ssid, const char *password,
         ap = json_object_get_object(obj, "wifi_ap");
     }
 
-    if (ssid && ssid[0])       json_object_set_string(ap, "ssid", ssid);
+    json_object_remove(ap, "ssid");
     if (password && password[0]) json_object_set_string(ap, "password", password);
     json_object_set_number(ap, "channel", channel);
     json_object_set_number(ap, "max_connections", max_conn);
@@ -403,7 +454,6 @@ esp_err_t wifi_ap_config_save(const char *ssid, const char *password,
      * response back to the browser before the association is killed. */
     ap_reapply_args_t *args = calloc(1, sizeof(*args));
     if (!args) return ESP_ERR_NO_MEM;
-    if (ssid)     strncpy(args->ssid,     ssid,     sizeof(args->ssid)     - 1);
     if (password) strncpy(args->password, password, sizeof(args->password) - 1);
     args->channel  = channel;
     args->max_conn = max_conn;

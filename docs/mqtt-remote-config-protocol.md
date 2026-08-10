@@ -247,7 +247,7 @@ response:  /gdx61/default/cfg/resp/5a53012a00000288
   "code": 200,
   "data": {
     "enabled": true,
-    "ssid": "LGW-Config",
+    "ssid": "GD6-5A53012A00000288",
     "password_set": true,
     "channel": 1,
     "max_connections": 4,
@@ -268,7 +268,7 @@ response:  /gdx61/default/cfg/resp/5a53012a00000288
 | 字段 | 类型 | 规则 |
 | --- | --- | --- |
 | `enabled` | boolean | 可选；唯一做严格类型检查的 Wi-Fi 字段 |
-| `ssid` | string | 可选；非空时更新 AP SSID，空串保留旧值；固定 `char[33]` 缓冲最多保留 32 bytes |
+| `ssid` | string | 可选；为向后兼容字段，接受但忽略，不能更新 AP SSID |
 | `password` | string | SET-only；非空时更新 AP 密码，空串保留旧密码；固定 `char[65]` 缓冲最多保留 64 bytes |
 | `channel` | number | 可选；RPC 层直接转为 `uint8_t`，客户端应使用合法 Wi-Fi 信道 |
 | `max_connections` | number | 可选；RPC 层直接转为 `uint8_t`，客户端应使用正整数 |
@@ -286,7 +286,6 @@ response:  /gdx61/default/cfg/resp/5a53012a00000288
   "domain": "wifi",
   "data": {
     "enabled": true,
-    "ssid": "GD6-Field",
     "channel": 6,
     "max_connections": 4,
     "sta": {
@@ -304,7 +303,8 @@ response:  /gdx61/default/cfg/resp/5a53012a00000288
 - AP 配置保存失败或 Wi-Fi 启停失败：`500`。
 - 其他字段没有统一的类型/范围拒绝，客户端应严格发送表中类型。
 - AP 空密码不清除旧密码；如需变更请发送非空新密码。
-- AP SET 在写盘前把 SSID、密码静默截断为最多 32、64 bytes，不返回 `400`。这里是 byte 上限，不是 Unicode 字符数；超长 UTF-8 还可能在多字节字符中间截断，客户端必须在 UTF-8 编码后限制长度。
+- AP SSID 是只读派生值：正常情况下由 `global_conf.json` 的 GatewayID 生成 `GD6-{大写 GatewayID}`，仅 GatewayID 缺失或无效时回退为 `LGW-Config`；旧顶层 `ssid` 字段接受但忽略，不能改变 AP SSID。
+- AP SET 在写盘前只把密码静默截断为最多 64 bytes，不返回 `400`。这里是 byte 上限，不是 Unicode 字符数；超长 UTF-8 还可能在多字节字符中间截断，客户端必须在 UTF-8 编码后限制长度。
 - STA 保存函数可把更长原文写入文件，但 GET 和运行时异步重配分别使用 `char[33]`、`char[65]`，因此回读/实际使用仍最多为 32/64 bytes，可能与文件内容不一致。客户端应对 AP 和 STA 都采用 32/64-byte 安全上限。
 - `sta` 不是安全的字段级增量对象：一旦请求包含 `sta`，固件就用请求侧 `enabled`、`ssid` 组装本次异步重配参数。尤其是省略/置空 `sta.ssid` 时，文件可能保留旧 SSID，但约 500 ms 后的任务仍以空 SSID 断开连接，并令运行时 STA 视为禁用；即使同时发送 `sta.enabled=true` 也不会连接。
 - 客户端提交 `sta` 时应发送完整期望状态：明确的 `sta.enabled`、非空且不超过 32 bytes 的 `sta.ssid`，以及需要使用的非空 `sta.password`；若有意沿用已保存密码，可以省略 password，但必须先确认设备已有正确密码。不要用只含 `sta.enabled` 或只含 `sta.password` 的对象做增量更新。

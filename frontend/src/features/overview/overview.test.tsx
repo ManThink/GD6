@@ -55,6 +55,7 @@ describe('OverviewPage', () => {
     cleanup();
     vi.useRealTimers();
     vi.unstubAllGlobals();
+    Reflect.deleteProperty(document, 'execCommand');
   });
 
   beforeEach(() => {
@@ -304,10 +305,12 @@ describe('OverviewPage', () => {
     expect(writeText).toHaveBeenCalledWith('5a53012a00000288');
   });
 
-  it('shows localized failure feedback when clipboard write is rejected', async () => {
+  it('uses the legacy copy fallback when the Clipboard API write is rejected', async () => {
     const user = userEvent.setup();
     const writeText = vi.fn(async () => { throw new Error('permission denied'); });
+    const execCommand = vi.fn(() => true);
     vi.stubGlobal('navigator', { ...window.navigator, clipboard: { writeText } });
+    Object.defineProperty(document, 'execCommand', { configurable: true, value: execCommand });
     const api = createGatewayApiStub({
       token: vi.fn(() => 'valid-token'),
       authState: vi.fn(async () => ({ using_default: false })),
@@ -321,13 +324,21 @@ describe('OverviewPage', () => {
       </Providers>,
     );
 
-    await user.click(await screen.findByRole('button', { name: '复制网关 EUI' }));
-    expect(await screen.findByText('无法复制网关 EUI，请手动复制。')).toBeInTheDocument();
+    const copyButton = await screen.findByRole('button', { name: '复制网关 EUI' });
+    await user.click(copyButton);
+    expect(await screen.findByText('网关 EUI 已复制')).toBeInTheDocument();
+    expect(writeText).toHaveBeenCalledWith('5a53012a00000288');
+    expect(execCommand).toHaveBeenCalledWith('copy');
+    expect(copyButton).toHaveFocus();
+    expect(document.querySelector('textarea')).not.toBeInTheDocument();
   });
 
-  it('shows localized failure feedback when the Clipboard API is unavailable', async () => {
+  it('shows localized failure feedback when both copy mechanisms fail', async () => {
     const user = userEvent.setup();
-    vi.stubGlobal('navigator', { ...window.navigator, clipboard: undefined });
+    const writeText = vi.fn(async () => { throw new Error('permission denied'); });
+    const execCommand = vi.fn(() => false);
+    vi.stubGlobal('navigator', { ...window.navigator, clipboard: { writeText } });
+    Object.defineProperty(document, 'execCommand', { configurable: true, value: execCommand });
     const api = createGatewayApiStub({
       token: vi.fn(() => 'valid-token'),
       authState: vi.fn(async () => ({ using_default: false })),
@@ -341,7 +352,40 @@ describe('OverviewPage', () => {
       </Providers>,
     );
 
-    await user.click(await screen.findByRole('button', { name: '复制网关 EUI' }));
+    const copyButton = await screen.findByRole('button', { name: '复制网关 EUI' });
+    await user.click(copyButton);
     expect(await screen.findByText('无法复制网关 EUI，请手动复制。')).toBeInTheDocument();
+    expect(execCommand).toHaveBeenCalledWith('copy');
+    expect(copyButton).toHaveFocus();
+    expect(document.querySelector('textarea')).not.toBeInTheDocument();
+  });
+
+  it('uses the legacy copy fallback when the Clipboard API is unavailable', async () => {
+    const user = userEvent.setup();
+    const execCommand = vi.fn(() => {
+      expect(document.querySelector('textarea')).toHaveValue('5a53012a00000288');
+      return true;
+    });
+    vi.stubGlobal('navigator', { ...window.navigator, clipboard: undefined });
+    Object.defineProperty(document, 'execCommand', { configurable: true, value: execCommand });
+    const api = createGatewayApiStub({
+      token: vi.fn(() => 'valid-token'),
+      authState: vi.fn(async () => ({ using_default: false })),
+      status: vi.fn(async () => STATUS_FIXTURE),
+      cellularStatus: vi.fn(async () => CELLULAR_FIXTURE),
+    });
+
+    render(
+      <Providers api={api}>
+        <OverviewPage />
+      </Providers>,
+    );
+
+    const copyButton = await screen.findByRole('button', { name: '复制网关 EUI' });
+    await user.click(copyButton);
+    expect(await screen.findByText('网关 EUI 已复制')).toBeInTheDocument();
+    expect(execCommand).toHaveBeenCalledWith('copy');
+    expect(copyButton).toHaveFocus();
+    expect(document.querySelector('textarea')).not.toBeInTheDocument();
   });
 });

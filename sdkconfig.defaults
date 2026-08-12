@@ -56,3 +56,9 @@ CONFIG_PERIPH_POWER_EN_GPIO=16
 # exceeds 10, and socket() then fails with ESP_ERR_ESP_TLS_CANNOT_CREATE_SOCKET
 # (0x8002) on the MQTT connection. 16 gives headroom for all concurrent users.
 CONFIG_LWIP_MAX_SOCKETS=16
+
+# Remote Config 依赖删除事件及时释放已由 ESP-MQTT 过期移除的周期 outbox tracker。
+CONFIG_MQTT_REPORT_DELETED_MESSAGES=y
+
+# tracker 按 msg_id 定向清理；递增 ID 在 30 秒活动窗口内不会发生随机碰撞。
+CONFIG_MQTT_MSG_ID_INCREMENTAL=y

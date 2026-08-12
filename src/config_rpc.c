@@ -11,6 +11,10 @@
 #include "esp_log.h"
 #include "esp_system.h"
 #include "esp_netif.h"
+#include "esp_spiffs.h"
+#include "esp_heap_caps.h"
+#include "esp_mac.h"
+#include "esp_wifi.h"
 
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
@@ -26,6 +30,7 @@
 #include "net_route_mgr.h"
 #include "mqtt_bridge.h"
 #include "mqtt_bridge_config.h"
+#include "ota_update.h"
 #include "sx1302_selftest.h"
 #include "uplink_driver.h"
 
@@ -1244,6 +1249,358 @@ static esp_err_t cr_station_set(const char *body, char **resp, int *status) {
     return respond(resp, status, 200, r);
 }
 
+/* 状态 builder 专用：挂载失败时父对象尚未接管 child，必须由此处释放。 */
+static bool status_json_add_object(JSON_Object *parent, const char *name,
+                                   JSON_Object **child_out)
+{
+    JSON_Value *child = json_value_init_object();
+    if (!child) return false;
+    if (json_object_set_value(parent, name, child) != JSONSuccess) {
+        json_value_free(child);
+        return false;
+    }
+    *child_out = json_value_get_object(child);
+    return *child_out != NULL;
+}
+
+static bool status_json_set_boolean(JSON_Object *object, const char *name, int value)
+{
+    return json_object_set_boolean(object, name, value) == JSONSuccess;
+}
+
+static bool status_json_set_string(JSON_Object *object, const char *name,
+                                   const char *value)
+{
+    return json_object_set_string(object, name, value) == JSONSuccess;
+}
+
+static bool status_json_set_number(JSON_Object *object, const char *name, double value)
+{
+    return json_object_set_number(object, name, value) == JSONSuccess;
+}
+
+static esp_err_t cr_status_get(char **resp, int *status)
+{
+    JSON_Value *root = json_value_init_object();
+    if (!root) return respond_err(resp, status, 500, "out of memory");
+    JSON_Object *o = json_value_get_object(root);
+
+    /* system */
+    JSON_Object *sys = NULL;
+    if (!status_json_add_object(o, "system", &sys)) goto json_failure;
+    if (!status_json_set_number(sys, "uptime_seconds",
+                                (double)(xTaskGetTickCount() * portTICK_PERIOD_MS / 1000)))
+        goto json_failure;
+    if (!status_json_set_number(sys, "free_heap", (double)esp_get_free_heap_size()))
+        goto json_failure;
+    if (!status_json_set_number(sys, "total_heap",
+                                (double)heap_caps_get_total_size(MALLOC_CAP_DEFAULT)))
+        goto json_failure;
+    if (!status_json_set_number(
+        sys, "internal_free_heap",
+        (double)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)))
+        goto json_failure;
+    if (!status_json_set_number(
+        sys, "internal_min_free_heap",
+        (double)heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)))
+        goto json_failure;
+    if (!status_json_set_number(
+        sys, "internal_largest_free_block",
+        (double)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)))
+        goto json_failure;
+    if (!status_json_set_string(sys, "chip_model", "ESP32-S3")) goto json_failure;
+    if (!status_json_set_string(sys, "sdk_version", esp_get_idf_version()))
+        goto json_failure;
+    {
+        ota_info_t fwinfo;
+        if (ota_get_info(&fwinfo) == ESP_OK) {
+            if (!status_json_set_string(sys, "firmware", fwinfo.version))
+                goto json_failure;
+            if (!status_json_set_string(sys, "build_date", fwinfo.build_date))
+                goto json_failure;
+        }
+    }
+
+    /* ethernet */
+    JSON_Object *eth = NULL;
+    if (!status_json_add_object(o, "ethernet", &eth)) goto json_failure;
+    bool eth_connected = ethernet_w5500_is_connected();
+    if (!status_json_set_boolean(eth, "connected", eth_connected)) goto json_failure;
+    if (!status_json_set_boolean(eth, "link_up", eth_connected)) goto json_failure;
+    if (!status_json_set_boolean(eth, "power_on", ethernet_w5500_power_is_on()))
+        goto json_failure;
+
+    uint8_t mac[6] = {0};
+    esp_read_mac(mac, ESP_MAC_ETH);
+    char mac_str[18];
+    snprintf(mac_str, sizeof(mac_str), "%02x:%02x:%02x:%02x:%02x:%02x",
+             mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+    if (!status_json_set_string(eth, "mac", mac_str)) goto json_failure;
+
+    if (eth_connected) {
+        esp_netif_ip_info_t ip_info;
+        esp_netif_dns_info_t dns_main, dns_backup;
+        bool is_dhcp;
+        if (ethernet_w5500_get_ip_config(&ip_info, &dns_main, &dns_backup, &is_dhcp) == ESP_OK) {
+            char buf[32];
+            snprintf(buf, sizeof(buf), IPSTR, IP2STR(&ip_info.ip));
+            if (!status_json_set_string(eth, "ip", buf)) goto json_failure;
+            snprintf(buf, sizeof(buf), IPSTR, IP2STR(&ip_info.netmask));
+            if (!status_json_set_string(eth, "netmask", buf)) goto json_failure;
+            snprintf(buf, sizeof(buf), IPSTR, IP2STR(&ip_info.gw));
+            if (!status_json_set_string(eth, "gateway", buf)) goto json_failure;
+            snprintf(buf, sizeof(buf), IPSTR, IP2STR(&dns_main.ip.u_addr.ip4));
+            if (!status_json_set_string(eth, "dns_main", buf)) goto json_failure;
+            snprintf(buf, sizeof(buf), IPSTR, IP2STR(&dns_backup.ip.u_addr.ip4));
+            if (!status_json_set_string(eth, "dns_backup", buf)) goto json_failure;
+            if (!status_json_set_boolean(eth, "is_dhcp", is_dhcp)) goto json_failure;
+        }
+        int speed_mbps = 0; bool full_duplex = false;
+        if (ethernet_w5500_get_link_info(&speed_mbps, &full_duplex) == ESP_OK) {
+            char sbuf[8];
+            snprintf(sbuf, sizeof(sbuf), "%dM", speed_mbps);
+            if (!status_json_set_string(eth, "speed", sbuf)) goto json_failure;
+            if (!status_json_set_string(eth, "duplex", full_duplex ? "FULL" : "HALF"))
+                goto json_failure;
+        } else {
+            if (!status_json_set_string(eth, "speed", "-")) goto json_failure;
+            if (!status_json_set_string(eth, "duplex", "-")) goto json_failure;
+        }
+    }
+
+    /* wifi ap */
+    JSON_Object *wifi_o = NULL;
+    if (!status_json_add_object(o, "wifi_ap", &wifi_o)) goto json_failure;
+    bool ap_started = wifi_ap_is_started();
+    if (!status_json_set_boolean(wifi_o, "started", ap_started)) goto json_failure;
+    if (!status_json_set_string(wifi_o, "ip", "192.168.4.1")) goto json_failure;
+    if (ap_started) {
+        char ssid[33] = {0}; uint8_t ch = 0;
+        wifi_ap_config_load(ssid, sizeof(ssid), NULL, 0, &ch, NULL);
+        if (!status_json_set_string(wifi_o, "ssid", ssid)) goto json_failure;
+        if (!status_json_set_number(wifi_o, "channel", ch)) goto json_failure;
+
+        wifi_sta_list_t sta_list = {0};
+        esp_netif_t *ap_netif = wifi_ap_get_netif();
+        if (ap_netif && esp_wifi_ap_get_sta_list(&sta_list) == ESP_OK) {
+            if (!status_json_set_number(wifi_o, "connected_stations", (double)sta_list.num))
+                goto json_failure;
+        } else {
+            if (!status_json_set_number(wifi_o, "connected_stations", 0))
+                goto json_failure;
+        }
+    } else {
+        if (!status_json_set_string(wifi_o, "ssid", "-")) goto json_failure;
+        if (!status_json_set_number(wifi_o, "channel", 0)) goto json_failure;
+        if (!status_json_set_number(wifi_o, "connected_stations", 0))
+            goto json_failure;
+    }
+
+    /* wifi sta (uplink) */
+    char st_ssid[33] = {0}, st_ip[16] = {0};
+    int st_rssi = 0;
+    bool st_conn = wifi_sta_get_info(st_ssid, sizeof(st_ssid), st_ip, sizeof(st_ip), &st_rssi);
+    if (!status_json_set_boolean(wifi_o, "sta_connected", st_conn)) goto json_failure;
+    if (!status_json_set_string(wifi_o, "sta_ssid", st_ssid)) goto json_failure;
+    if (!status_json_set_string(wifi_o, "sta_ip", st_ip)) goto json_failure;
+    if (!status_json_set_number(wifi_o, "sta_rssi", st_rssi)) goto json_failure;
+
+    /* lora */
+    JSON_Object *lora = NULL;
+    if (!status_json_add_object(o, "lora", &lora)) goto json_failure;
+    uplink_driver_t drv = uplink_driver_get();
+    bool is_station = (drv == UPLINK_STATION);
+    if (!status_json_set_string(lora, "driver", uplink_driver_str(drv)))
+        goto json_failure;
+    if (!status_json_set_boolean(
+            lora, "running", is_station ? basicstation_is_running() : pkt_fwd_is_running()))
+        goto json_failure;
+    if (!status_json_set_boolean(
+            lora, "connected", is_station ? basicstation_tc_connected() : pkt_fwd_is_running()))
+        goto json_failure;
+    JSON_Value *gc = json_parse_file_with_comments("/spiffs/global_conf.json");
+    if (gc) {
+        JSON_Object *gco = json_value_get_object(gc);
+        JSON_Object *gw = gco ? json_object_get_object(gco, "gateway_conf") : NULL;
+        if (gw) {
+            const char *server_address = json_object_get_string(gw, "server_address");
+            if (server_address &&
+                !status_json_set_string(lora, "server_address", server_address)) {
+                json_value_free(gc);
+                goto json_failure;
+            }
+            if (!status_json_set_number(
+                    lora, "serv_port_up", json_object_get_number(gw, "serv_port_up"))) {
+                json_value_free(gc);
+                goto json_failure;
+            }
+            if (!status_json_set_number(
+                    lora, "serv_port_down", json_object_get_number(gw, "serv_port_down"))) {
+                json_value_free(gc);
+                goto json_failure;
+            }
+            const char *gateway_id = json_object_get_string(gw, "gateway_ID");
+            if (gateway_id && !status_json_set_string(lora, "gateway_id", gateway_id)) {
+                json_value_free(gc);
+                goto json_failure;
+            }
+            const char *region = json_object_get_string(gw, "region");
+            if (!status_json_set_string(lora, "region", region ? region : "CN470")) {
+                json_value_free(gc);
+                goto json_failure;
+            }
+            const char *model = json_object_get_string(gw, "model");
+            if (!status_json_set_string(sys, "model", model ? model : "GD6")) {
+                json_value_free(gc);
+                goto json_failure;
+            }
+        }
+        json_value_free(gc);
+    }
+
+    if (is_station) {
+        char uri[160] = {0};
+        FILE *f = fopen("/spiffs/tc.uri", "r");
+        if (f) {
+            if (fgets(uri, sizeof(uri), f)) {
+                uri[strcspn(uri, "\r\n")] = '\0';
+                size_t n = strlen(uri);
+                while (n > 0 && (uri[n - 1] == ' ' || uri[n - 1] == '\t')) uri[--n] = '\0';
+            }
+            fclose(f);
+        }
+        if (!status_json_set_string(lora, "server_address", uri)) goto json_failure;
+    }
+
+    /* spiffs */
+    JSON_Object *sp = NULL;
+    if (!status_json_add_object(o, "spiffs", &sp)) goto json_failure;
+    size_t total = 0, used = 0;
+    esp_spiffs_info("storage", &total, &used);
+    if (!status_json_set_number(sp, "total_bytes", (double)total)) goto json_failure;
+    if (!status_json_set_number(sp, "used_bytes", (double)used)) goto json_failure;
+
+    return respond(resp, status, 200, root);
+
+json_failure:
+    json_value_free(root);
+    return respond_err(resp, status, 500, "out of memory");
+}
+
+static const char *sim_state_str(cell_sim_state_t v)
+{
+    switch (v) {
+        case CELL_SIM_ABSENT:       return "absent";
+        case CELL_SIM_PIN_REQUIRED: return "pin_required";
+        case CELL_SIM_READY:        return "ready";
+        case CELL_SIM_ERROR:        return "error";
+        default:                    return "unknown";
+    }
+}
+
+static const char *reg_state_str(cell_reg_state_t v)
+{
+    switch (v) {
+        case CELL_REG_NOT_REGISTERED: return "not_registered";
+        case CELL_REG_SEARCHING:      return "searching";
+        case CELL_REG_DENIED:         return "denied";
+        case CELL_REG_HOME:           return "home";
+        case CELL_REG_ROAMING:        return "roaming";
+        default:                      return "unknown";
+    }
+}
+
+static const char *act_str(cell_access_tech_t v)
+{
+    switch (v) {
+        case CELL_ACT_GSM:   return "GSM";
+        case CELL_ACT_UTRAN: return "UMTS";
+        case CELL_ACT_LTE:   return "LTE";
+        default:             return "unknown";
+    }
+}
+
+static esp_err_t cr_cellular_status_get(char **resp, int *status)
+{
+    cell_status_t st;
+    cellular_4g_get_status(&st);
+    JSON_Value *res = json_value_init_object();
+    if (!res) return respond_err(resp, status, 500, "out of memory");
+    JSON_Object *robj = json_value_get_object(res);
+
+    if (!status_json_set_boolean(robj, "modem_present", st.modem_present))
+        goto json_failure;
+    if (!status_json_set_string(robj, "sim_state", sim_state_str(st.sim_state)))
+        goto json_failure;
+    if (!status_json_set_string(robj, "reg_state", reg_state_str(st.reg_state)))
+        goto json_failure;
+    if (!status_json_set_number(robj, "rssi_dbm", st.rssi_dbm)) goto json_failure;
+    if (!status_json_set_number(robj, "csq_raw", st.csq_raw)) goto json_failure;
+    if (!status_json_set_number(robj, "signal_bars", cellular_csq_to_bars(st.csq_raw)))
+        goto json_failure;
+    if (!status_json_set_number(robj, "ber", st.ber)) goto json_failure;
+    if (!status_json_set_string(robj, "operator", st.operator_name)) goto json_failure;
+    if (!status_json_set_string(robj, "access_tech", act_str(st.access_tech)))
+        goto json_failure;
+    if (!status_json_set_string(robj, "imei", st.imei)) goto json_failure;
+    if (!status_json_set_string(robj, "iccid", st.iccid)) goto json_failure;
+    if (!status_json_set_string(robj, "apn_active", st.apn_active)) goto json_failure;
+    if (!status_json_set_boolean(robj, "ppp_connected", st.ppp_connected))
+        goto json_failure;
+
+    char ip[16] = "", nm[16] = "", gw[16] = "";
+    if (st.ip_info.ip.addr) {
+        snprintf(ip, sizeof(ip), IPSTR, IP2STR(&st.ip_info.ip));
+        snprintf(nm, sizeof(nm), IPSTR, IP2STR(&st.ip_info.netmask));
+        snprintf(gw, sizeof(gw), IPSTR, IP2STR(&st.ip_info.gw));
+    }
+    if (!status_json_set_string(robj, "ip", ip)) goto json_failure;
+    if (!status_json_set_string(robj, "netmask", nm)) goto json_failure;
+    if (!status_json_set_string(robj, "gateway", gw)) goto json_failure;
+
+    return respond(resp, status, 200, res);
+
+json_failure:
+    json_value_free(res);
+    return respond_err(resp, status, 500, "out of memory");
+}
+
+static esp_err_t cr_mqtt_bridge_status_get(char **resp, int *status)
+{
+    mqtt_bridge_status_t st;
+    mqtt_bridge_get_status(&st);
+    JSON_Value *res = json_value_init_object();
+    if (!res) return respond_err(resp, status, 500, "out of memory");
+    JSON_Object *o = json_value_get_object(res);
+    if (!status_json_set_boolean(o, "enabled", st.enabled)) goto json_failure;
+    if (!status_json_set_boolean(o, "broker_connected", st.broker_connected))
+        goto json_failure;
+    if (!status_json_set_string(o, "broker_uri", st.broker_uri)) goto json_failure;
+    if (!status_json_set_string(o, "last_disconnect_reason", st.last_disconnect_reason))
+        goto json_failure;
+    if (!status_json_set_number(o, "uptime_s", st.uptime_s)) goto json_failure;
+    if (!status_json_set_number(o, "rx_uplink_count", st.rx_uplink_count))
+        goto json_failure;
+    if (!status_json_set_number(o, "tx_publish_count", st.tx_publish_count))
+        goto json_failure;
+    if (!status_json_set_number(o, "publish_error_count", st.publish_error_count))
+        goto json_failure;
+    if (!status_json_set_number(o, "rx_subscribe_count", st.rx_subscribe_count))
+        goto json_failure;
+    if (!status_json_set_number(o, "tx_pullresp_count", st.tx_pullresp_count))
+        goto json_failure;
+    if (!status_json_set_number(o, "last_uplink_ms", (double)st.last_uplink_ms))
+        goto json_failure;
+    if (!status_json_set_number(o, "last_downlink_ms", (double)st.last_downlink_ms))
+        goto json_failure;
+
+    return respond(resp, status, 200, res);
+
+json_failure:
+    json_value_free(res);
+    return respond_err(resp, status, 500, "out of memory");
+}
+
 /* ---- 分发器（域 case 由 Task 2–6 插入）---- */
 
 esp_err_t config_rpc_get(const char *domain, char **resp, int *status)
@@ -1263,6 +1620,9 @@ esp_err_t config_rpc_get(const char *domain, char **resp, int *status)
     if (strcmp(domain, "cellular") == 0) return cr_cellular_get(resp, status);
     if (strcmp(domain, "mqtt_bridge") == 0) return cr_mqtt_bridge_get(resp, status);
     if (strcmp(domain, "station") == 0) return cr_station_get(resp, status);
+    if (strcmp(domain, "status") == 0) return cr_status_get(resp, status);
+    if (strcmp(domain, "cellular_status") == 0) return cr_cellular_status_get(resp, status);
+    if (strcmp(domain, "mqtt_bridge_status") == 0) return cr_mqtt_bridge_status_get(resp, status);
     /* CONFIG_RPC_GET_CASES */
     return respond_err(resp, status, 404, "unknown domain");
 }

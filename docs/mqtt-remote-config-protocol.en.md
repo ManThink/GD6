@@ -4,13 +4,13 @@
 
 ## 1. Protocol Overview
 
-GD6 provides remote-configuration RPC through a dedicated MQTT client. This client is fully isolated from `mqtt_bridge` and has its own enable switch, broker, credentials, Client ID, TLS materials, and topics. After the remote-configuration channel receives a request, a queue with a depth of 6 passes it to a dedicated worker. The worker first verifies the device login password, then invokes the shared `config_rpc` configuration core and publishes a response.
+GD6 provides remote-configuration RPC through a dedicated MQTT client. This client is fully isolated from `mqtt_bridge` and has its own enable switch, broker, credentials, Client ID, TLS materials, and topics. In addition to request-response traffic, Remote Config proactively publishes a periodic aggregate status message. After the remote-configuration channel receives a request, a queue with a depth of 6 passes it to a dedicated worker. The worker first verifies the device login password, then invokes the shared `config_rpc` configuration core and publishes a response.
 
 - Message encoding: UTF-8 JSON.
 - Operations: `get`, `set`, and `restart`.
 - Configuration domains: `ethernet`, `wifi`, `lora`, `cellular`, `mqtt_bridge`, and `station`.
 - Maximum request payload: 4096 bytes.
-- Requests and responses use the configured `qos`; response retain is fixed at `0`.
+- Requests, RPC responses, and proactive status messages use the configured `qos`; retain is fixed at `0` for responses and proactive status messages.
 - The Web REST API also reuses `config_rpc`, but this document defines only the MQTT Remote Config channel.
 
 The current implementation does not provide request deduplication, idempotency protection, transactions, retries, strict response ordering, or eventual-delivery guarantees. Callers should use a unique `request_id` for local correlation and timeout management.
@@ -32,18 +32,18 @@ Configuration is read from the `remote_config` object in `/spiffs/remote_config.
 | `tls.use_bundle` | Uses the ESP-IDF CA bundle for TLS | `true`; when `false`, `/spiffs/remote_cfg_ca.pem` is loaded, and MQTT does not start if loading fails |
 | `tls.client_auth` | Enables client-certificate authentication | `false`; when `true`, `/spiffs/remote_cfg_client.crt` and `/spiffs/remote_cfg_client.key` are loaded, and MQTT does not start if either fails |
 | `topic_req` | Request-topic override | `""`; a non-empty value completely replaces the default template |
-| `topic_resp` | Response-topic override | `""`; a non-empty value completely replaces the default template |
+| `topic_resp` | Shared-topic override for RPC responses and proactive status messages | `""`; a non-empty value completely replaces the default template |
 
 Fixed runtime parameters:
 
 | Parameter | Current Value |
 | --- | --- |
 | Default Client ID | `{gateway_id}-cfg` |
-| Default request topic | `/gdx61/{username_or_default}/cfg/req/{gateway_id}` |
-| Default response topic | `/gdx61/{username_or_default}/cfg/resp/{gateway_id}` |
+| Default request topic | `/gd6/{username_or_default}/cfg/req/{gateway_id}` |
+| Default response topic | `/gd6/{username_or_default}/cfg/resp/{gateway_id}` |
 | Request queue depth | 6 |
 | Maximum payload | 4096 bytes |
-| Response retain | 0 |
+| Response and proactive-status retain | 0 |
 | Network reconnect interval | 5000 ms |
 | Network timeout | 10000 ms |
 
@@ -51,8 +51,8 @@ In the current repository, `gateway_ID` is `5a53012a00000288`, while `username`,
 
 ```text
 client_id: 5a53012a00000288-cfg
-request:   /gdx61/default/cfg/req/5a53012a00000288
-response:  /gdx61/default/cfg/resp/5a53012a00000288
+request:   /gd6/default/cfg/req/5a53012a00000288
+response:  /gd6/default/cfg/resp/5a53012a00000288
 ```
 
 This is only an expanded example based on the current repository's factory data. Before integration testing, use the device's actual `gateway_ID`, `username`, and custom topic configuration.
@@ -113,7 +113,7 @@ The response always attempts to include `request_id`, `code`, `data`, and `error
 
 ### 4.1 `get`
 
-`op=get` reads the current persistent configuration and selected runtime state for `domain`. `data` is ignored. Success returns `code=200`, with the result in response `data`.
+`op=get` reads the current persistent configuration and selected runtime state for `domain`. The six existing configuration domains return persistent configuration plus selected runtime state; the three new status domains read instantaneous runtime state only and do not accept SET. Dynamic fields vary with the sampling time, but they use the same field set, JSON types, and generation rules as the corresponding REST endpoints. `data` is ignored. Success returns `code=200`, with the result in response `data`.
 
 ### 4.2 `set`
 
@@ -158,6 +158,32 @@ The response always attempts to include `request_id`, `code`, `data`, and `error
   "error": null
 }
 ```
+
+### 4.4 Proactive Periodic Device Status
+
+Immediately after the Remote Config MQTT connection succeeds, the device publishes an aggregate status message to the existing `topic_resp`; it then publishes once every 60 seconds. This message is not a client RPC response, but it reuses the response envelope, configured `qos`, and `retain=0`. Its fixed envelope fields are `request_id: "periodic-status"` and `domain: "periodic_status"`.
+
+```json
+{
+  "request_id": "periodic-status",
+  "domain": "periodic_status",
+  "code": 200,
+  "data": {
+    "system": {},
+    "ethernet": {},
+    "wifi_ap": {},
+    "lora": {},
+    "spiffs": {}
+  },
+  "error": null
+}
+```
+
+The outer `domain: "periodic_status"` distinguishes proactive periodic reports from RPC responses; it is not a queryable RPC domain. The `data` object is still generated through the same `config_rpc_get("status")` logic used by `GET /api/status` and MQTT `op=get, domain=status`. If status generation fails, the device publishes `code: 500`, `data: null`, and a specific `error`; if the envelope itself cannot be serialized, that report is skipped and the device logs the failure.
+
+Reports are neither cached nor replayed while disconnected. After reconnection, the device immediately publishes the latest status and restarts the 60-second interval. The connection generation is checked both before status generation and immediately before publish. If the connection changes during generation, the stale message is discarded, and the next cycle generates and publishes one fresh report for the new connection. If a long-running RPC blocks the worker across multiple intervals, the worker publishes only the latest status once and does not catch up historical intervals.
+
+Proactive messages do not increment `rx_request_count` or `auth_fail_count`, and do not change `last_request_ms` or `last_op`. After they use the existing publish entry point, they increment `tx_response_count`. This counter still indicates only that firmware called the asynchronous publish API; it does not prove that the broker acknowledged the message through PUBACK.
 
 ## 5. Configuration Domain Reference
 
@@ -698,6 +724,18 @@ Every field is optional: missing means unchanged; an empty string deletes the co
 
 This call only writes credential files and does not actively restart station. When station is the current uplink driver, it returns `restart station to apply`; otherwise, it returns `saved; applies when station becomes the active driver`.
 
+### 5.7 Read-Only Status Domains
+
+The following domains support only `op=get`. Using `op=set` enters `config_rpc_set()` and returns `404 unknown domain`.
+
+| Domain | Corresponding REST Endpoint | Returned Content |
+| --- | --- | --- |
+| `status` | `GET /api/status` | Aggregate `system`, `ethernet`, `wifi_ap`, `lora`, and `spiffs` status |
+| `cellular_status` | `GET /api/cellular/status` | Modem, SIM, registration, signal, identity, APN, PPP, and IP status |
+| `mqtt_bridge_status` | `GET /api/mqtt_bridge/status` | Bridge connection state, broker, counters, and most recent transmit/receive times |
+
+The MQTT success response `data` and the corresponding REST response body are produced by the same `config_rpc` builder. Dynamic values may differ between two independent requests, but their field sets, JSON types, and generation rules are identical. `/api/remote_config/status` is not an MQTT RPC domain.
+
 ## 6. Status Codes, Errors, and No-Response Scenarios
 
 | code | Meaning | Typical Sources |
@@ -747,8 +785,8 @@ $brokerPassword = '<broker-password>'
 $useBrokerAuth = $true
 $gatewayId = '5a53012a00000288'
 $devicePassword = '<device-login-password>'
-$requestTopic = "/gdx61/default/cfg/req/$gatewayId"
-$responseTopic = "/gdx61/default/cfg/resp/$gatewayId"
+$requestTopic = "/gd6/default/cfg/req/$gatewayId"
+$responseTopic = "/gd6/default/cfg/resp/$gatewayId"
 
 function Publish-RemoteConfig {
     param([Parameter(Mandatory)][hashtable]$Request)
@@ -788,7 +826,7 @@ mosquitto_sub -h $brokerHost -p $brokerPort -t $responseTopic -q 1 -v
 
 Keep the subscription running in one PowerShell window. In a second window, paste the variables and `Publish-RemoteConfig` definition again, then publish. Every later example first constructs a hashtable and uses `ConvertTo-Json -Depth 8 -Compress` to produce a one-line payload, rather than concatenating `$devicePassword` directly into JSON. The helper uses `mosquitto_pub -s` to read the message from stdin, avoiding the legacy Windows PowerShell 5.1 native-argument behavior that strips JSON quotes. A PowerShell pipeline normally appends a newline to the payload; this is valid surrounding JSON whitespace and does not change the message. Native pipelines in Windows PowerShell 5.1 actually read the global encoding variable, so the helper must temporarily modify `$global:OutputEncoding`. The `finally` block restores the previous global value whether publication succeeds or fails. During publication, do not run another task in the same PowerShell process that depends on a different native stdin encoding. A non-zero native-process exit code is converted to a PowerShell exception, and callers must not treat that publication as successful.
 
-### 8.2 GET for All Six Domains
+### 8.2 GET for All Nine Domains
 
 ```powershell
 Publish-RemoteConfig @{ request_id = 'get-ethernet-001'; auth = $devicePassword; op = 'get'; domain = 'ethernet'; data = @{} }
@@ -797,9 +835,12 @@ Publish-RemoteConfig @{ request_id = 'get-lora-001'; auth = $devicePassword; op 
 Publish-RemoteConfig @{ request_id = 'get-cellular-001'; auth = $devicePassword; op = 'get'; domain = 'cellular'; data = @{} }
 Publish-RemoteConfig @{ request_id = 'get-mqtt-bridge-001'; auth = $devicePassword; op = 'get'; domain = 'mqtt_bridge'; data = @{} }
 Publish-RemoteConfig @{ request_id = 'get-station-001'; auth = $devicePassword; op = 'get'; domain = 'station'; data = @{} }
+Publish-RemoteConfig @{ request_id = 'get-status-001'; auth = $devicePassword; op = 'get'; domain = 'status'; data = @{} }
+Publish-RemoteConfig @{ request_id = 'get-cellular-status-001'; auth = $devicePassword; op = 'get'; domain = 'cellular_status'; data = @{} }
+Publish-RemoteConfig @{ request_id = 'get-mqtt-bridge-status-001'; auth = $devicePassword; op = 'get'; domain = 'mqtt_bridge_status'; data = @{} }
 ```
 
-### 8.3 Representative SET for All Six Domains
+### 8.3 Representative SET for All Six Configuration Domains
 
 Confirm the target values on the test device first, especially network, broker, and uplink-driver settings. The following examples use minimal representative changes but still write device configuration.
 
@@ -839,12 +880,12 @@ Publish-RemoteConfig @{ request_id = 'restart-system-001'; auth = $devicePasswor
 ## 9. Security and Implementation Limitations
 
 - `auth` is the device's web login password; `remote_config.password` is the broker password; and `mqtt_bridge.password` belongs to another independent MQTT client. The three are not interchangeable.
-- Production environments should use `mqtts://`, a trusted CA, mTLS where required, and restricted ACLs for request and response topics. TLS protects transport only and does not replace device-password authentication.
+- Production environments should use `mqtts://`, a trusted CA, mTLS where required, and restricted ACLs for request and response topics; permission to publish on the response topic also carries proactive status messages. TLS protects transport only and does not replace device-password authentication.
 - The firmware does not validate the actual topic string on which a request arrived; it only subscribes to the configured request topic. Broker ACLs should block unauthorized publishers.
-- `request_id` provides no deduplication. Before retrying `set` or `restart` after a server timeout, evaluate the effect of repeating its side effects.
+- `request_id` provides no deduplication. Subscribers must use `request_id` to distinguish `periodic-status` from ordinary RPC responses. Before retrying `set` or `restart` after a server timeout, evaluate the effect of repeating its side effects.
 - Requests accept only a payload delivered completely in a single MQTT event. Fragmented messages are silently discarded even when their total length is no more than 4096 bytes.
 - Domains differ in the strictness of type and range validation. Clients must not depend on invalid values being rejected uniformly. Send the field types documented here and perform a GET readback after SET.
-- Response publication uses an asynchronous API. The code only checks whether the broker is connected at call time and does not inspect the message ID, PUBACK, or publish return value. `cnt_tx_response` also does not prove broker acknowledgement.
+- RPC responses and periodic status messages both use an asynchronous publish API. RPC responses check whether the broker is connected before the call, while periodic status also validates the expected connection generation. The code does not inspect the message ID, PUBACK, or publish return value. `tx_response_count` therefore does not prove broker acknowledgement.
 - The worker processes requests serially. A long LoRa restart blocks later queued requests, and new requests receive no response after the queue becomes full.
 - Credential GET returns only presence indicators. Do not store real passwords or certificate private keys in logs, test payloads, or repository files.
 
@@ -852,19 +893,20 @@ Publish-RemoteConfig @{ request_id = 'restart-system-001'; auth = $devicePasswor
 
 | Protocol Content | Current Source of Truth |
 | --- | --- |
-| Default topics, queue depth, and payload limit | `src/remote_config.c:36-41` |
-| Response publication, request envelope, authentication, operations, status codes, and restart responses | `src/remote_config.c:114-196` |
-| MQTT fragmentation, oversized messages, memory failures, and queue drops | `src/remote_config.c:242-258` |
-| Client ID, network timing, QoS/TLS, and response retain | `src/remote_config.c:285-342` |
-| Gateway ID, default username, and topic expansion | `src/remote_config.c:361-412` |
+| Fixed envelope, connection trigger, 60-second scheduling, and disconnect semantics for periodic aggregate status | `build_periodic_status_message()`, `worker_task()`, and `mqtt_event_handler()` in `src/remote_config.c` |
+| Default topics, queue depth, and payload limit | `TOPIC_REQ_FMT`, `TOPIC_RESP_FMT`, `RC_QUEUE_DEPTH`, and `RC_MAX_PAYLOAD` in `src/remote_config.c` |
+| Response publication, request envelope, authentication, operations, status codes, and restart responses | `publish_response()` and `handle_request()` in `src/remote_config.c` |
+| MQTT fragmentation, oversized messages, memory failures, and queue drops | `mqtt_event_handler()` in `src/remote_config.c` |
+| Client ID, network timing, QoS/TLS, and response retain | `start_mqtt()` and `publish_response()` in `src/remote_config.c` |
+| Gateway ID, default username, and topic expansion | `load_gateway_id()` and `remote_config_start()` in `src/remote_config.c` |
 | Channel settings fields and defaults | `src/remote_config_settings.h`, `src/remote_config_settings.c`, and `data/remote_config.json` |
 | `restart` behavior | `src/config_rpc.c:239-263` and `src/config_rpc.h` |
-| Fields, validation, persistence, and side effects for all six domains | `src/config_rpc.c:268-1093` |
-| Domain dispatch and missing/unknown domain handling | `src/config_rpc.c:1098-1138` |
+| Fields, validation, persistence, and side effects for the six writable configuration domains and three read-only status domains | `src/config_rpc.c:268-1500` |
+| Domain dispatch and missing/unknown domain handling | `src/config_rpc.c:1505-1548` |
 | Wi-Fi AP/STA string buffers and approximately 500 ms asynchronous reconfiguration | `src/wifi_ap.c:326-416` and `src/wifi_ap.c:537-627` |
 | MQTT bridge fixed-string buffer capacities | `src/mqtt_bridge_config.h:25-38` and `src/config_rpc.c:892-935` |
 | Difference between Station's 256-byte GET URI buffer and 8192-byte SET validation | `src/config_rpc.c:966-1032` |
 | Current Gateway ID and LoRa example values | `data/global_conf.json` |
 | Current Ethernet, Wi-Fi, Cellular, and MQTT bridge example defaults | `data/eth_config.json`, `data/wifi_ap.json`, `data/cellular_config.json`, and `data/mqtt_bridge_config.json` |
 
-For integration acceptance, use the sequence “subscribe to responses → GET all six domains → SET selected fields → GET readback → error cases.” Run dangerous restart cases individually and last, then confirm recovery through serial logs and the application link.
+For integration acceptance, use the sequence “subscribe to responses → GET all nine domains → SET selected fields → GET readback → error cases.” Run dangerous restart cases individually and last, then confirm recovery through serial logs and the application link.

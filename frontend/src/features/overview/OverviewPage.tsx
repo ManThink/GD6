@@ -33,6 +33,41 @@ function formatBytes(bytes: number | undefined): string {
   return `${bytes} B`;
 }
 
+// 设备控制台常由 HTTP 地址打开，此时 Clipboard API 不可用，需保留同步回退。
+function legacyCopyText(text: string): boolean {
+  const activeElement = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+  const textarea = document.createElement('textarea');
+  textarea.value = text;
+  textarea.setAttribute('readonly', '');
+  textarea.style.position = 'fixed';
+  textarea.style.left = '-9999px';
+  textarea.style.opacity = '0';
+  document.body.appendChild(textarea);
+  textarea.focus();
+  textarea.select();
+
+  try {
+    return document.execCommand('copy');
+  } catch {
+    return false;
+  } finally {
+    textarea.remove();
+    activeElement?.focus();
+  }
+}
+
+async function copyText(text: string): Promise<boolean> {
+  if (navigator.clipboard?.writeText) {
+    try {
+      await navigator.clipboard.writeText(text);
+      return true;
+    } catch {
+      // Clipboard API 被拒绝时继续尝试兼容方案。
+    }
+  }
+  return legacyCopyText(text);
+}
+
 function CellularSummary({ state }: { state: ReturnType<typeof useAsyncResource<CellularStatus>> }) {
   const { t } = useI18n();
   if (state.status === 'error') {
@@ -107,16 +142,11 @@ export function OverviewPage({ onNavigate: explicitNavigate }: OverviewPageProps
   const gatewayEui = lora.gateway_id ?? '';
   const copyGatewayEui = async () => {
     if (!gatewayEui) return;
-    if (!navigator.clipboard?.writeText) {
-      pushToast({ kind: 'error', title: t('overview.copyGatewayEuiFailed') });
-      return;
-    }
-    try {
-      await navigator.clipboard.writeText(gatewayEui);
-      pushToast({ kind: 'success', title: t('overview.copyGatewayEuiSuccess') });
-    } catch {
-      pushToast({ kind: 'error', title: t('overview.copyGatewayEuiFailed') });
-    }
+    const copied = await copyText(gatewayEui);
+    pushToast({
+      kind: copied ? 'success' : 'error',
+      title: t(copied ? 'overview.copyGatewayEuiSuccess' : 'overview.copyGatewayEuiFailed'),
+    });
   };
 
   return (

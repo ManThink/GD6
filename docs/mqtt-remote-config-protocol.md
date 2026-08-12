@@ -4,13 +4,13 @@
 
 ## 1. 协议概述
 
-GD6 使用一个独立的 MQTT 客户端提供远程配置 RPC。该客户端与 `mqtt_bridge` 完全隔离，拥有独立的开关、broker、凭据、Client ID、TLS 材料和 Topic。远程配置通道收到请求后，由深度为 6 的队列交给专用 worker，先校验设备登录密码，再调用共享的 `config_rpc` 配置核心并发布响应。
+GD6 使用一个独立的 MQTT 客户端提供远程配置 RPC。该客户端与 `mqtt_bridge` 完全隔离，拥有独立的开关、broker、凭据、Client ID、TLS 材料和 Topic。Remote Config 除请求响应外还会主动发布周期综合状态。远程配置通道收到请求后，由深度为 6 的队列交给专用 worker，先校验设备登录密码，再调用共享的 `config_rpc` 配置核心并发布响应。
 
 - 消息编码：UTF-8 JSON。
 - 操作：`get`、`set`、`restart`。
 - 配置域：`ethernet`、`wifi`、`lora`、`cellular`、`mqtt_bridge`、`station`。
 - 最大请求 payload：4096 bytes。
-- 请求与响应使用配置项 `qos`；响应的 retain 固定为 `0`。
+- 请求、RPC 响应与主动状态使用配置项 `qos`；响应和主动状态的 retain 固定为 `0`。
 - `config_rpc` 也由 Web REST API 复用，但本文只定义 MQTT Remote Config 通道。
 
 当前实现不提供请求去重、幂等保护、事务、重试、严格响应顺序或最终送达保证。调用方应使用唯一 `request_id` 做本地关联和超时管理。
@@ -32,18 +32,18 @@ GD6 使用一个独立的 MQTT 客户端提供远程配置 RPC。该客户端与
 | `tls.use_bundle` | TLS 时使用 ESP-IDF CA bundle | `true`；为 `false` 时加载 `/spiffs/remote_cfg_ca.pem`，加载失败则 MQTT 不启动 |
 | `tls.client_auth` | 是否启用客户端证书认证 | `false`；为 `true` 时加载 `/spiffs/remote_cfg_client.crt` 和 `/spiffs/remote_cfg_client.key`，任一加载失败则 MQTT 不启动 |
 | `topic_req` | 请求 Topic 覆盖值 | `""`；非空时完全覆盖默认模板 |
-| `topic_resp` | 响应 Topic 覆盖值 | `""`；非空时完全覆盖默认模板 |
+| `topic_resp` | RPC 响应与主动状态共用的 Topic 覆盖值 | `""`；非空时完全覆盖默认模板 |
 
 运行时固定参数：
 
 | 参数 | 当前值 |
 | --- | --- |
 | 默认 Client ID | `{gateway_id}-cfg` |
-| 默认 request Topic | `/gdx61/{username_or_default}/cfg/req/{gateway_id}` |
-| 默认 response Topic | `/gdx61/{username_or_default}/cfg/resp/{gateway_id}` |
+| 默认 request Topic | `/gd6/{username_or_default}/cfg/req/{gateway_id}` |
+| 默认 response Topic | `/gd6/{username_or_default}/cfg/resp/{gateway_id}` |
 | 请求队列深度 | 6 |
 | 最大 payload | 4096 bytes |
-| 响应 retain | 0 |
+| 响应和主动状态 retain | 0 |
 | 网络重连间隔 | 5000 ms |
 | 网络超时 | 10000 ms |
 
@@ -51,8 +51,8 @@ GD6 使用一个独立的 MQTT 客户端提供远程配置 RPC。该客户端与
 
 ```text
 client_id: 5a53012a00000288-cfg
-request:   /gdx61/default/cfg/req/5a53012a00000288
-response:  /gdx61/default/cfg/resp/5a53012a00000288
+request:   /gd6/default/cfg/req/5a53012a00000288
+response:  /gd6/default/cfg/resp/5a53012a00000288
 ```
 
 这只是当前仓库出厂数据的展开示例。联调前必须以设备实际 `gateway_ID`、`username` 和自定义 Topic 配置为准。
@@ -113,7 +113,7 @@ response:  /gdx61/default/cfg/resp/5a53012a00000288
 
 ### 4.1 `get`
 
-`op=get` 按 `domain` 读取当前持久化配置和部分运行时状态。`data` 被忽略。成功返回 `code=200`，结果位于响应 `data`。
+`op=get` 按 `domain` 读取当前持久化配置和部分运行时状态。六个既有配置 domain 返回持久化配置及部分运行态；三个新增状态 domain 只读取瞬时运行态、不接受 SET。动态字段会随采样时刻变化，但与对应 REST 接口具有同一字段集合、类型和生成规则。`data` 被忽略。成功返回 `code=200`，结果位于响应 `data`。
 
 ### 4.2 `set`
 
@@ -158,6 +158,32 @@ response:  /gdx61/default/cfg/resp/5a53012a00000288
   "error": null
 }
 ```
+
+### 4.4 设备主动周期状态上报
+
+Remote Config MQTT 连接成功后立即向现有 `topic_resp` 发布一次综合状态，之后每 60 秒发布一次。该消息不是客户端 RPC 响应，但复用响应信封、配置项 `qos` 和 `retain=0`。固定信封字段为 `request_id: "periodic-status"`、`domain: "periodic_status"`。
+
+```json
+{
+  "request_id": "periodic-status",
+  "domain": "periodic_status",
+  "code": 200,
+  "data": {
+    "system": {},
+    "ethernet": {},
+    "wifi_ap": {},
+    "lora": {},
+    "spiffs": {}
+  },
+  "error": null
+}
+```
+
+外层 `domain: "periodic_status"` 仅用于区分设备主动周期上报，不是可查询的 RPC domain。`data` 仍与 `GET /api/status`、MQTT `op=get, domain=status` 共用 `config_rpc_get("status")` 生成逻辑。状态生成失败时发布 `code: 500`、`data: null` 和具体 `error`；如果信封自身无法序列化，则本次跳过并记录设备日志。
+
+断线期间不缓存、不补发；重连后立即发布最新状态并重新按 60 秒计时。状态生成前和实际 publish 前都会校验连接代数；生成期间若发生断线重连，旧连接消息会被丢弃，下一轮只为新连接立即生成并发布一次最新状态。worker 被耗时 RPC 阻塞并跨过多个周期时只发布一次最新状态，不追赶历史周期。
+
+主动消息不增加 `rx_request_count`、`auth_fail_count`，也不修改 `last_request_ms` 或 `last_op`；调用现有发布入口后计入 `tx_response_count`。`tx_response_count` 仍只表示固件调用了异步 publish，不代表 broker 已通过 PUBACK 确认。
 
 ## 5. 配置域参考
 
@@ -698,6 +724,18 @@ GET 不返回 `password` 或 `pin` 明文，只返回 `password_set`、`pin_set`
 
 此调用只写凭据文件，不主动重启 station。当前上行驱动为 station 时返回 `restart station to apply`；否则返回 `saved; applies when station becomes the active driver`。
 
+### 5.7 只读状态 domain
+
+以下 domain 仅支持 `op=get`；使用 `op=set` 会进入 `config_rpc_set()` 并返回 `404 unknown domain`。
+
+| Domain | 对应 REST 接口 | 返回内容 |
+| --- | --- | --- |
+| `status` | `GET /api/status` | `system`、`ethernet`、`wifi_ap`、`lora`、`spiffs` 综合状态 |
+| `cellular_status` | `GET /api/cellular/status` | 模组、SIM、注册、信号、身份、APN、PPP 和 IP 状态 |
+| `mqtt_bridge_status` | `GET /api/mqtt_bridge/status` | bridge 连接态、broker、计数器和最近收发时间 |
+
+MQTT 成功响应的 `data` 与对应 REST 响应正文由同一个 `config_rpc` builder 生成。两次独立请求的动态数值可能不同，但字段集合、JSON 类型和生成规则一致。`/api/remote_config/status` 不属于 MQTT RPC domain。
+
 ## 6. 状态码、错误和无响应场景
 
 | code | 含义 | 典型来源 |
@@ -747,8 +785,8 @@ $brokerPassword = '<broker-password>'
 $useBrokerAuth = $true
 $gatewayId = '5a53012a00000288'
 $devicePassword = '<device-login-password>'
-$requestTopic = "/gdx61/default/cfg/req/$gatewayId"
-$responseTopic = "/gdx61/default/cfg/resp/$gatewayId"
+$requestTopic = "/gd6/default/cfg/req/$gatewayId"
+$responseTopic = "/gd6/default/cfg/resp/$gatewayId"
 
 function Publish-RemoteConfig {
     param([Parameter(Mandatory)][hashtable]$Request)
@@ -788,7 +826,7 @@ mosquitto_sub -h $brokerHost -p $brokerPort -t $responseTopic -q 1 -v
 
 先在一个 PowerShell 窗口保持订阅，再在另一个窗口重新粘贴变量与 `Publish-RemoteConfig` 定义并发布。后续示例全部先构造 hashtable，再由 `ConvertTo-Json -Depth 8 -Compress` 生成单行 payload，不直接把 `$devicePassword` 拼接进 JSON。helper 使用 `mosquitto_pub -s` 从 stdin 读取消息，避免 Windows PowerShell 5.1 旧式原生参数传递剥除 JSON 引号；PowerShell pipeline 通常会在 payload 末尾附加换行，该换行属于 JSON 允许的外围空白，不改变消息内容。Windows PowerShell 5.1 的原生 pipeline 实际读取全局编码变量，因此 helper 必须短暂修改 `$global:OutputEncoding`；无论发布成功或失败，`finally` 都会恢复调用前的全局值。发布期间不要在同一 PowerShell 进程并行运行依赖其他原生 stdin 编码的任务。原生进程非零退出码会转为 PowerShell 异常，调用方不得把该次发布视为成功。
 
-### 8.2 六个 domain 的 GET
+### 8.2 九个 domain 的 GET
 
 ```powershell
 Publish-RemoteConfig @{ request_id = 'get-ethernet-001'; auth = $devicePassword; op = 'get'; domain = 'ethernet'; data = @{} }
@@ -797,9 +835,12 @@ Publish-RemoteConfig @{ request_id = 'get-lora-001'; auth = $devicePassword; op 
 Publish-RemoteConfig @{ request_id = 'get-cellular-001'; auth = $devicePassword; op = 'get'; domain = 'cellular'; data = @{} }
 Publish-RemoteConfig @{ request_id = 'get-mqtt-bridge-001'; auth = $devicePassword; op = 'get'; domain = 'mqtt_bridge'; data = @{} }
 Publish-RemoteConfig @{ request_id = 'get-station-001'; auth = $devicePassword; op = 'get'; domain = 'station'; data = @{} }
+Publish-RemoteConfig @{ request_id = 'get-status-001'; auth = $devicePassword; op = 'get'; domain = 'status'; data = @{} }
+Publish-RemoteConfig @{ request_id = 'get-cellular-status-001'; auth = $devicePassword; op = 'get'; domain = 'cellular_status'; data = @{} }
+Publish-RemoteConfig @{ request_id = 'get-mqtt-bridge-status-001'; auth = $devicePassword; op = 'get'; domain = 'mqtt_bridge_status'; data = @{} }
 ```
 
-### 8.3 六个 domain 的代表性 SET
+### 8.3 六个配置 domain 的代表性 SET
 
 先在测试设备确认目标值，尤其是网络、broker 和上行驱动配置。以下示例使用最小代表性变更，仍会写入设备配置。
 
@@ -839,12 +880,12 @@ Publish-RemoteConfig @{ request_id = 'restart-system-001'; auth = $devicePasswor
 ## 9. 安全与实现限制
 
 - `auth` 是设备 Web 登录密码；`remote_config.password` 是 broker 密码；`mqtt_bridge.password` 又属于另一个独立 MQTT 客户端。三者不可混用。
-- 生产环境应使用 `mqtts://`、可信 CA，按需启用 mTLS，并限制 request/response Topic ACL。TLS 只保护传输，不能替代设备密码鉴权。
+- 生产环境应使用 `mqtts://`、可信 CA，按需启用 mTLS，并限制 request/response Topic ACL；response 发布权限也承载主动状态。TLS 只保护传输，不能替代设备密码鉴权。
 - 固件不校验请求实际到达的 Topic 字符串，只订阅已配置 request Topic；broker ACL 应阻止未授权发布者。
-- `request_id` 无去重能力；服务端超时后重试 `set`/`restart` 前必须评估重复副作用。
+- `request_id` 无去重能力；订阅方必须通过 `request_id` 区分 `periodic-status` 与普通 RPC 响应；服务端超时后重试 `set`/`restart` 前必须评估重复副作用。
 - 请求只接受单个 MQTT event 中完整交付的 payload。即使总长不超过 4096 bytes，发生分片也会被静默丢弃。
 - 不同 domain 的类型和范围校验强度不同。客户端不得依赖非法值被统一拒绝，应按本文字段类型发送，并在 SET 后执行 GET 回读。
-- 响应 publish 使用异步 API，代码只判断调用时 broker 是否连接，不检查消息 ID、PUBACK 或发布返回值，`cnt_tx_response` 也不代表 broker 已确认。
+- RPC 响应和周期状态的 publish 都使用异步 API；RPC 响应在调用前判断 broker 是否连接，周期状态还会校验预期连接代数。代码不检查消息 ID、PUBACK 或发布返回值，`tx_response_count` 也不代表 broker 已确认。
 - worker 串行处理请求；长时间 LoRa restart 会阻塞后续队列请求，队列满后新请求无响应。
 - 凭据 GET 只返回是否存在；不要通过日志、测试 payload 或仓库文件保存真实密码、证书私钥。
 
@@ -852,19 +893,20 @@ Publish-RemoteConfig @{ request_id = 'restart-system-001'; auth = $devicePasswor
 
 | 协议内容 | 当前事实来源 |
 | --- | --- |
-| 默认 Topic、队列深度、payload 上限 | `src/remote_config.c:36-41` |
-| 响应发布、请求信封、鉴权、操作、状态码和 restart 响应 | `src/remote_config.c:114-196` |
-| MQTT 分片、超长、内存和队列丢弃 | `src/remote_config.c:242-258` |
-| Client ID、网络时序、QoS/TLS、响应 retain | `src/remote_config.c:285-342` |
-| Gateway ID、默认 username、Topic 展开 | `src/remote_config.c:361-412` |
+| 周期综合状态的固定信封、连接触发、60 秒调度和断线语义 | `src/remote_config.c` 的 `build_periodic_status_message()`、`worker_task()`、`mqtt_event_handler()` |
+| 默认 Topic、队列深度、payload 上限 | `src/remote_config.c` 的 `TOPIC_REQ_FMT`、`TOPIC_RESP_FMT`、`RC_QUEUE_DEPTH`、`RC_MAX_PAYLOAD` |
+| 响应发布、请求信封、鉴权、操作、状态码和 restart 响应 | `src/remote_config.c` 的 `publish_response()`、`handle_request()` |
+| MQTT 分片、超长、内存和队列丢弃 | `src/remote_config.c` 的 `mqtt_event_handler()` |
+| Client ID、网络时序、QoS/TLS、响应 retain | `src/remote_config.c` 的 `start_mqtt()`、`publish_response()` |
+| Gateway ID、默认 username、Topic 展开 | `src/remote_config.c` 的 `load_gateway_id()`、`remote_config_start()` |
 | 通道设置字段和默认值 | `src/remote_config_settings.h`、`src/remote_config_settings.c`、`data/remote_config.json` |
 | `restart` 行为 | `src/config_rpc.c:239-263`、`src/config_rpc.h` |
-| 六个 domain 字段、校验、持久化和副作用 | `src/config_rpc.c:268-1093` |
-| domain 分发、missing/unknown domain | `src/config_rpc.c:1098-1138` |
+| 六个可写配置 domain 与三个只读状态 domain 的字段、校验、持久化和副作用 | `src/config_rpc.c:268-1500` |
+| domain 分发、missing/unknown domain | `src/config_rpc.c:1505-1548` |
 | Wi-Fi AP/STA 字符串缓冲和约 500 ms 异步重配 | `src/wifi_ap.c:326-416`、`src/wifi_ap.c:537-627` |
 | MQTT bridge 固定字符串缓冲容量 | `src/mqtt_bridge_config.h:25-38`、`src/config_rpc.c:892-935` |
 | Station URI 256-byte GET 缓冲与 8192-byte SET 校验差异 | `src/config_rpc.c:966-1032` |
 | 当前 Gateway ID 与 LoRa 示例值 | `data/global_conf.json` |
 | 当前 Ethernet、Wi-Fi、Cellular、MQTT bridge 示例默认值 | `data/eth_config.json`、`data/wifi_ap.json`、`data/cellular_config.json`、`data/mqtt_bridge_config.json` |
 
-联调验收建议按“订阅响应 → 六域 GET → 选定字段 SET → GET 回读 → 错误用例”的顺序执行。危险 restart 用例必须最后单独执行，并结合串口日志和业务链路确认恢复结果。
+联调验收建议按“订阅响应 → 九域 GET → 选定字段 SET → GET 回读 → 错误用例”的顺序执行。危险 restart 用例必须最后单独执行，并结合串口日志和业务链路确认恢复结果。

@@ -31,6 +31,7 @@
 #include "uplink_driver.h"
 #include "debug_cli.h"
 #include "json_memory.h"
+#include "memory_diag.h"
 
 static const char *TAG = "main";
 
@@ -172,6 +173,7 @@ void app_main(void)
     periph_power_reset();
     ESP_ERROR_CHECK(esp_netif_init());
     ESP_ERROR_CHECK(esp_event_loop_create_default());
+    memory_diag_log("phase0_core_ready");
 
     /* ---- Phase 1: SPIFFS (mount early so config is available) ---- */
     bool spiffs_ok = (mount_spiffs() == ESP_OK);
@@ -231,6 +233,7 @@ void app_main(void)
     net_route_mgr_set_sta_netif(wifi_sta_get_netif());
     ESP_LOGI(TAG, "WiFi STA netif registered with route manager");
     net_route_mgr_reevaluate();
+    memory_diag_log("phase3_network_ready");
 
     /* ---- Phase 4: Web server ---- */
     if (spiffs_ok) {
@@ -244,6 +247,7 @@ void app_main(void)
         if (remote_config_start() != ESP_OK) {
             ESP_LOGW(TAG, "remote_config_start failed");
         }
+        memory_diag_log("remote_config_after_start");
     } else {
         ESP_LOGE(TAG, "SPIFFS not mounted -- web config and packet forwarder unavailable");
     }
@@ -284,9 +288,13 @@ void app_main(void)
                 if (mqtt_bridge_start() != ESP_OK) {
                     ESP_LOGW(TAG, "mqtt_bridge_start failed; pkt_fwd will talk to configured LNS directly");
                 }
+                memory_diag_log("mqtt_bridge_after_start");
+                memory_diag_log("pkt_fwd_before_start");
                 if (pkt_fwd_start() != ESP_OK) {
                     ESP_LOGE(TAG, "pkt_fwd_start failed");
+                    memory_diag_log("pkt_fwd_start_failed");
                 } else {
+                    memory_diag_log("pkt_fwd_start_ok");
                     if (xTaskCreatePinnedToCore(net_watchdog_task, "net_wdt", 4096, NULL, 4, NULL, tskNO_AFFINITY) != pdPASS) {
                         ESP_LOGE(TAG, "failed to spawn net watchdog task");
                     }

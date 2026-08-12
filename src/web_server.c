@@ -202,172 +202,15 @@ static esp_err_t static_handler(httpd_req_t *req)
 static esp_err_t api_status_get(httpd_req_t *req)
 {
     WEB_AUTH_GUARD(req);
-    JSON_Value *root = json_value_init_object();
-    JSON_Object *o = json_value_get_object(root);
-
-    /* system */
-    json_object_set_value(o, "system", json_value_init_object());
-    JSON_Object *sys = json_object_get_object(o, "system");
-    json_object_set_number(sys, "uptime_seconds", (double)(xTaskGetTickCount() * portTICK_PERIOD_MS / 1000));
-    json_object_set_number(sys, "free_heap", (double)esp_get_free_heap_size());
-    json_object_set_number(sys, "total_heap", (double)heap_caps_get_total_size(MALLOC_CAP_DEFAULT));
-    json_object_set_number(
-        sys, "internal_free_heap",
-        (double)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
-    json_object_set_number(
-        sys, "internal_min_free_heap",
-        (double)heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
-    json_object_set_number(
-        sys, "internal_largest_free_block",
-        (double)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
-    json_object_set_string(sys, "chip_model", "ESP32-S3");
-    json_object_set_string(sys, "sdk_version", esp_get_idf_version());
-    {
-        ota_info_t fwinfo;
-        if (ota_get_info(&fwinfo) == ESP_OK) {
-            json_object_set_string(sys, "firmware",   fwinfo.version);
-            json_object_set_string(sys, "build_date", fwinfo.build_date);
-        }
-    }
-
-    /* ethernet */
-    json_object_set_value(o, "ethernet", json_value_init_object());
-    JSON_Object *eth = json_object_get_object(o, "ethernet");
-    bool eth_connected = ethernet_w5500_is_connected();
-    json_object_set_boolean(eth, "connected", eth_connected);
-    json_object_set_boolean(eth, "link_up", eth_connected);
-    json_object_set_boolean(eth, "power_on", ethernet_w5500_power_is_on());
-
-    uint8_t mac[6] = {0};
-    esp_read_mac(mac, ESP_MAC_ETH);
-    char mac_str[18];
-    snprintf(mac_str, sizeof(mac_str), "%02x:%02x:%02x:%02x:%02x:%02x",
-             mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
-    json_object_set_string(eth, "mac", mac_str);
-
-    if (eth_connected) {
-        esp_netif_ip_info_t ip_info;
-        esp_netif_dns_info_t dns_main, dns_backup;
-        bool is_dhcp;
-        if (ethernet_w5500_get_ip_config(&ip_info, &dns_main, &dns_backup, &is_dhcp) == ESP_OK) {
-            char buf[32];
-            snprintf(buf, sizeof(buf), IPSTR, IP2STR(&ip_info.ip));
-            json_object_set_string(eth, "ip", buf);
-            snprintf(buf, sizeof(buf), IPSTR, IP2STR(&ip_info.netmask));
-            json_object_set_string(eth, "netmask", buf);
-            snprintf(buf, sizeof(buf), IPSTR, IP2STR(&ip_info.gw));
-            json_object_set_string(eth, "gateway", buf);
-            snprintf(buf, sizeof(buf), IPSTR, IP2STR(&dns_main.ip.u_addr.ip4));
-            json_object_set_string(eth, "dns_main", buf);
-            snprintf(buf, sizeof(buf), IPSTR, IP2STR(&dns_backup.ip.u_addr.ip4));
-            json_object_set_string(eth, "dns_backup", buf);
-            json_object_set_boolean(eth, "is_dhcp", is_dhcp);
-        }
-        int speed_mbps = 0; bool full_duplex = false;
-        if (ethernet_w5500_get_link_info(&speed_mbps, &full_duplex) == ESP_OK) {
-            char sbuf[8];
-            snprintf(sbuf, sizeof(sbuf), "%dM", speed_mbps);
-            json_object_set_string(eth, "speed",  sbuf);
-            json_object_set_string(eth, "duplex", full_duplex ? "FULL" : "HALF");
-        } else {
-            json_object_set_string(eth, "speed",  "-");
-            json_object_set_string(eth, "duplex", "-");
-        }
-    }
-
-    /* wifi ap */
-    json_object_set_value(o, "wifi_ap", json_value_init_object());
-    JSON_Object *wifi_o = json_object_get_object(o, "wifi_ap");
-    bool ap_started = wifi_ap_is_started();
-    json_object_set_boolean(wifi_o, "started", ap_started);
-    json_object_set_string(wifi_o, "ip", "192.168.4.1");
-    if (ap_started) {
-        char ssid[33] = {0}; uint8_t ch = 0;
-        wifi_ap_config_load(ssid, sizeof(ssid), NULL, 0, &ch, NULL);
-        json_object_set_string(wifi_o, "ssid", ssid);
-        json_object_set_number(wifi_o, "channel", ch);
-
-        /* count connected stations */
-        wifi_sta_list_t sta_list = {0};
-        esp_netif_t *ap_netif = wifi_ap_get_netif();
-        if (ap_netif && esp_wifi_ap_get_sta_list(&sta_list) == ESP_OK) {
-            json_object_set_number(wifi_o, "connected_stations", (double)sta_list.num);
-        } else {
-            json_object_set_number(wifi_o, "connected_stations", 0);
-        }
-    } else {
-        json_object_set_string(wifi_o, "ssid", "-");
-        json_object_set_number(wifi_o, "channel", 0);
-        json_object_set_number(wifi_o, "connected_stations", 0);
-    }
-
-    /* wifi sta (uplink) */
-    char st_ssid[33] = {0}, st_ip[16] = {0};
-    int st_rssi = 0;
-    bool st_conn = wifi_sta_get_info(st_ssid, sizeof(st_ssid), st_ip, sizeof(st_ip), &st_rssi);
-    json_object_set_boolean(wifi_o, "sta_connected", st_conn);
-    json_object_set_string(wifi_o, "sta_ssid", st_ssid);
-    json_object_set_string(wifi_o, "sta_ip", st_ip);
-    json_object_set_number(wifi_o, "sta_rssi", st_rssi);
-
-    /* lora —— 状态按生效驱动（pktfwd / station）呈现 */
-    json_object_set_value(o, "lora", json_value_init_object());
-    JSON_Object *lora = json_object_get_object(o, "lora");
-    uplink_driver_t drv = uplink_driver_get();
-    bool is_station = (drv == UPLINK_STATION);
-    json_object_set_string (lora, "driver",    uplink_driver_str(drv));   /* "pktfwd"/"station" */
-    json_object_set_boolean(lora, "running",   is_station ? basicstation_is_running()   : pkt_fwd_is_running());
-    json_object_set_boolean(lora, "connected", is_station ? basicstation_tc_connected() : pkt_fwd_is_running());
-    /* Read server info from global_conf.json */
-    JSON_Value *gc = json_parse_file_with_comments("/spiffs/global_conf.json");
-    if (gc) {
-        JSON_Object *gco = json_value_get_object(gc);
-        JSON_Object *gw = gco ? json_object_get_object(gco, "gateway_conf") : NULL;
-        if (gw) {
-            json_object_set_string(lora, "server_address", json_object_get_string(gw, "server_address"));
-            json_object_set_number(lora, "serv_port_up", json_object_get_number(gw, "serv_port_up"));
-            json_object_set_number(lora, "serv_port_down", json_object_get_number(gw, "serv_port_down"));
-            json_object_set_string(lora, "gateway_id", json_object_get_string(gw, "gateway_ID"));
-            /* region + model come from gateway_conf (operator-editable in global_conf.json) */
-            const char *region = json_object_get_string(gw, "region");
-            json_object_set_string(lora, "region", region ? region : "CN470");
-            const char *model = json_object_get_string(gw, "model");
-            json_object_set_string(sys, "model", model ? model : "GD6");
-        }
-        json_value_free(gc);
-    }
-
-    /* station 模式：server_address 显示实际连的 wss LNS 地址（/spiffs/tc.uri），
-     * 覆盖上面从 global_conf.json 取的 pktfwd 用 server_address。 */
-    if (is_station) {
-        char uri[160] = {0};
-        FILE *f = fopen("/spiffs/tc.uri", "r");
-        if (f) {
-            if (fgets(uri, sizeof(uri), f)) {
-                uri[strcspn(uri, "\r\n")] = '\0';            /* 去换行 */
-                size_t n = strlen(uri);
-                while (n > 0 && (uri[n-1] == ' ' || uri[n-1] == '\t')) uri[--n] = '\0';
-            }
-            fclose(f);
-        }
-        json_object_set_string(lora, "server_address", uri);  /* 读失败则空串 → 前端显示 — */
-    }
-
-    /* spiffs */
-    json_object_set_value(o, "spiffs", json_value_init_object());
-    JSON_Object *sp = json_object_get_object(o, "spiffs");
-    size_t total = 0, used = 0;
-    esp_spiffs_info("storage", &total, &used);
-    json_object_set_number(sp, "total_bytes", (double)total);
-    json_object_set_number(sp, "used_bytes", (double)used);
-
-    char *json_str = json_serialize_to_string(root);
-    json_value_free(root);
-    if (!json_str) { httpd_resp_send_500(req); return ESP_FAIL; }
-    send_json(req, json_str, 200);
-    json_free_serialized_string(json_str);
+    char *resp = NULL;
+    int status = 500;
+    config_rpc_get("status", &resp, &status);
+    if (!resp) { httpd_resp_send_500(req); return ESP_FAIL; }
+    send_json(req, resp, status);
+    free(resp);
     return ESP_OK;
 }
+
 
 /* ---- GET /api/ethernet ---- 薄包装 ---- */
 static esp_err_t api_ethernet_get(httpd_req_t *req)
@@ -624,79 +467,20 @@ static esp_err_t api_cellular_put(httpd_req_t *req)
 }
 
 /* ---- GET /api/cellular/status ---- */
-static const char *sim_state_str(cell_sim_state_t v)
-{
-    switch (v) {
-        case CELL_SIM_ABSENT:       return "absent";
-        case CELL_SIM_PIN_REQUIRED: return "pin_required";
-        case CELL_SIM_READY:        return "ready";
-        case CELL_SIM_ERROR:        return "error";
-        default:                    return "unknown";
-    }
-}
-static const char *reg_state_str(cell_reg_state_t v)
-{
-    switch (v) {
-        case CELL_REG_NOT_REGISTERED: return "not_registered";
-        case CELL_REG_SEARCHING:      return "searching";
-        case CELL_REG_DENIED:         return "denied";
-        case CELL_REG_HOME:           return "home";
-        case CELL_REG_ROAMING:        return "roaming";
-        default:                      return "unknown";
-    }
-}
-static const char *act_str(cell_access_tech_t v)
-{
-    switch (v) {
-        case CELL_ACT_GSM:   return "GSM";
-        case CELL_ACT_UTRAN: return "UMTS";
-        case CELL_ACT_LTE:   return "LTE";
-        default:             return "unknown";
-    }
-}
 
 static esp_err_t api_cellular_status_get(httpd_req_t *req)
 {
     WEB_AUTH_GUARD(req);
-    cell_status_t st;
-    cellular_4g_get_status(&st);
-
-    JSON_Value  *res  = json_value_init_object();
-    JSON_Object *robj = json_value_get_object(res);
-
-    json_object_set_boolean(robj, "modem_present", st.modem_present);
-    json_object_set_string (robj, "sim_state",     sim_state_str(st.sim_state));
-    json_object_set_string (robj, "reg_state",     reg_state_str(st.reg_state));
-    json_object_set_number (robj, "rssi_dbm",      st.rssi_dbm);
-    json_object_set_number (robj, "csq_raw",       st.csq_raw);
-    json_object_set_number (robj, "signal_bars",   cellular_csq_to_bars(st.csq_raw));
-    json_object_set_number (robj, "ber",           st.ber);
-    json_object_set_string (robj, "operator",      st.operator_name);
-    json_object_set_string (robj, "access_tech",   act_str(st.access_tech));
-    json_object_set_string (robj, "imei",          st.imei);
-    json_object_set_string (robj, "iccid",         st.iccid);
-    json_object_set_string (robj, "apn_active",    st.apn_active);
-    json_object_set_boolean(robj, "ppp_connected", st.ppp_connected);
-
-    char ip[16] = "", nm[16] = "", gw[16] = "";
-    if (st.ip_info.ip.addr) {
-        snprintf(ip, sizeof(ip), IPSTR, IP2STR(&st.ip_info.ip));
-        snprintf(nm, sizeof(nm), IPSTR, IP2STR(&st.ip_info.netmask));
-        snprintf(gw, sizeof(gw), IPSTR, IP2STR(&st.ip_info.gw));
-    }
-    json_object_set_string(robj, "ip",      ip);
-    json_object_set_string(robj, "netmask", nm);
-    json_object_set_string(robj, "gateway", gw);
-
-    char *js = json_serialize_to_string(res);
-    json_value_free(res);
-    if (!js) { httpd_resp_send_500(req); return ESP_FAIL; }
-    send_json(req, js, 200);
-    json_free_serialized_string(js);
+    char *resp = NULL;
+    int status = 500;
+    config_rpc_get("cellular_status", &resp, &status);
+    if (!resp) { httpd_resp_send_500(req); return ESP_FAIL; }
+    send_json(req, resp, status);
+    free(resp);
     return ESP_OK;
 }
 
-/* ==========================================================================
+/* ===========================================================================
  * MQTT bridge API
  *
  * GET    /api/mqtt_bridge         - return config (password is hidden, only
@@ -745,32 +529,15 @@ static esp_err_t api_mqtt_bridge_put(httpd_req_t *req)
 static esp_err_t api_mqtt_bridge_status_get(httpd_req_t *req)
 {
     WEB_AUTH_GUARD(req);
-    mqtt_bridge_status_t st;
-    mqtt_bridge_get_status(&st);
-
-    JSON_Value  *res = json_value_init_object();
-    JSON_Object *o   = json_value_get_object(res);
-    json_object_set_boolean(o, "enabled",                 st.enabled);
-    json_object_set_boolean(o, "broker_connected",        st.broker_connected);
-    json_object_set_string (o, "broker_uri",              st.broker_uri);
-    json_object_set_string (o, "last_disconnect_reason",  st.last_disconnect_reason);
-    json_object_set_number (o, "uptime_s",                st.uptime_s);
-    json_object_set_number (o, "rx_uplink_count",         st.rx_uplink_count);
-    json_object_set_number (o, "tx_publish_count",        st.tx_publish_count);
-    json_object_set_number (o, "publish_error_count",     st.publish_error_count);
-    json_object_set_number (o, "rx_subscribe_count",      st.rx_subscribe_count);
-    json_object_set_number (o, "tx_pullresp_count",       st.tx_pullresp_count);
-    /* JSON numbers are doubles; ms-since-boot fits exactly up to 2^53 (~285k years). */
-    json_object_set_number (o, "last_uplink_ms",          (double)st.last_uplink_ms);
-    json_object_set_number (o, "last_downlink_ms",        (double)st.last_downlink_ms);
-
-    char *js = json_serialize_to_string(res);
-    json_value_free(res);
-    if (!js) { httpd_resp_send_500(req); return ESP_FAIL; }
-    send_json(req, js, 200);
-    json_free_serialized_string(js);
+    char *resp = NULL;
+    int status = 500;
+    config_rpc_get("mqtt_bridge_status", &resp, &status);
+    if (!resp) { httpd_resp_send_500(req); return ESP_FAIL; }
+    send_json(req, resp, status);
+    free(resp);
     return ESP_OK;
 }
+
 
 /* Extract a query param value into out (NUL-terminated). Returns ESP_OK iff
  * the query string contained the key. */
@@ -955,7 +722,13 @@ static esp_err_t api_remote_config_put(httpd_req_t *req)
         ESP_LOGE(TAG, "PUT /api/remote_config: save failed");
         httpd_resp_send_500(req); return ESP_FAIL;
     }
-    remote_config_apply_config();
+    esp_err_t apply_err = remote_config_apply_config();
+    if (apply_err != ESP_OK) {
+        ESP_LOGE(TAG, "PUT /api/remote_config: apply failed: %s",
+                 esp_err_to_name(apply_err));
+        httpd_resp_send_500(req);
+        return ESP_FAIL;
+    }
     send_json(req, "{\"applied\":true}", 200);
     return ESP_OK;
 }
@@ -1014,7 +787,13 @@ static esp_err_t api_remote_config_cert_post(httpd_req_t *req)
     fclose(f);
     remove(path);
     if (rename(tmp, path) != 0) { remove(tmp); httpd_resp_send_500(req); return ESP_FAIL; }
-    remote_config_apply_config();
+    esp_err_t apply_err = remote_config_apply_config();
+    if (apply_err != ESP_OK) {
+        ESP_LOGE(TAG, "POST /api/remote_config/cert: apply failed: %s",
+                 esp_err_to_name(apply_err));
+        httpd_resp_send_500(req);
+        return ESP_FAIL;
+    }
     send_json(req, "{\"uploaded\":true}", 200);
     return ESP_OK;
 }
@@ -1027,7 +806,13 @@ static esp_err_t api_remote_config_cert_delete(httpd_req_t *req)
     const char *path = remote_cfg_cert_path_for_kind(kind);
     if (!path) { httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "invalid kind"); return ESP_FAIL; }
     remove(path);  /* idempotent */
-    remote_config_apply_config();
+    esp_err_t apply_err = remote_config_apply_config();
+    if (apply_err != ESP_OK) {
+        ESP_LOGE(TAG, "DELETE /api/remote_config/cert: apply failed: %s",
+                 esp_err_to_name(apply_err));
+        httpd_resp_send_500(req);
+        return ESP_FAIL;
+    }
     send_json(req, "{\"deleted\":true}", 200);
     return ESP_OK;
 }

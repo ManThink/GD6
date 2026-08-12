@@ -5,9 +5,9 @@
  *   packet_forwarder talks UDP to 127.0.0.1:1700 (PUSH_DATA) and 127.0.0.1:1701
  *   (PULL_DATA / PULL_RESP). Two worker tasks loop on recvfrom() of those
  *   sockets. Uplink: strip 12-byte Semtech header, publish JSON payload to
- *   /gdx61/{username}/ns/up/gw/{gw_id}. Downlink: MQTT event handler builds a fresh 12-byte
- *   PULL_RESP header and sendto()s the JSON to the most recent PULL_DATA
- *   source address (captured under critical section).
+ *   /gd6/{username}/ns/up/gw/{gw_id}. Downlink: MQTT event handler wraps the
+ *   raw txpk object and builds a 4-byte PULL_RESP header, then sendto()s it to
+ *   the most recent PULL_DATA source address (captured under critical section).
  *
  *   The pkt_fwd code itself is left untouched except for one weak hook called
  *   at the tail of parse_gateway_configuration(); the strong symbol is defined
@@ -17,15 +17,18 @@
  */
 
 #include "mqtt_bridge.h"
+#include "mqtt_memory_limits.h"
 
 #include <string.h>
 #include <stdlib.h>
 #include <stdio.h>
+#include <stdint.h>
 
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "esp_random.h"
 #include "esp_crt_bundle.h"
+#include "esp_heap_caps.h"
 
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -52,12 +55,23 @@ static const char *TAG = "mqtt_bridge";
 #define PKT_TX_ACK      5
 #define PROTOCOL_VERSION 2
 
-#define UDP_HEADER_SIZE 12
-#define UDP_RX_BUFSIZE  4096        /* per-recv buffer */
+#define SEMTECH_DATA_HEADER_SIZE      12
+#define SEMTECH_PULL_RESP_HEADER_SIZE 4
+#define UDP_RX_BUFSIZE                 4096        /* per-recv buffer */
 
-/* topics: /gdx61/{username}/ns/{up|dn}/gw/{gateway_id} */
-#define TOPIC_UP_FMT    "/gd61/%s/ns/up/gw/%s"
-#define TOPIC_DN_FMT    "/gd61/%s/ns/dn/gw/%s"
+static const char PULL_RESP_JSON_PREFIX[] = "{\"txpk\":";
+static const char PULL_RESP_JSON_SUFFIX[] = "}";
+
+typedef enum {
+    PULL_RESP_BUILD_OK = 0,
+    PULL_RESP_BUILD_INVALID_JSON,
+    PULL_RESP_BUILD_NO_MEMORY,
+    PULL_RESP_BUILD_TOO_LARGE,
+} pull_resp_build_result_t;
+
+/* topics: /gd6/{username}/ns/{up|dn}/gw/{gateway_id} */
+#define TOPIC_UP_FMT    "/gd6/%s/ns/up/gw/%s"
+#define TOPIC_DN_FMT    "/gd6/%s/ns/dn/gw/%s"
 
 /* --------------------------------------------------------------------------
  * Module state
@@ -124,6 +138,60 @@ static uint64_t now_ms(void)
 
 static void status_lock(void)   { if (s.status_mtx) xSemaphoreTake(s.status_mtx, portMAX_DELAY); }
 static void status_unlock(void) { if (s.status_mtx) xSemaphoreGive(s.status_mtx); }
+
+static pull_resp_build_result_t build_pull_resp(const char *payload,
+                                                size_t payload_len,
+                                                uint16_t token,
+                                                uint8_t **pkt_out,
+                                                size_t *pkt_len_out)
+{
+    const size_t prefix_len = sizeof(PULL_RESP_JSON_PREFIX) - 1;
+    const size_t suffix_len = sizeof(PULL_RESP_JSON_SUFFIX) - 1;
+    const size_t fixed_len = SEMTECH_PULL_RESP_HEADER_SIZE + prefix_len + suffix_len;
+
+    if (!payload || payload_len == 0 || !pkt_out || !pkt_len_out) {
+        return PULL_RESP_BUILD_INVALID_JSON;
+    }
+    *pkt_out = NULL;
+    *pkt_len_out = 0;
+    if (payload_len > SIZE_MAX - fixed_len - 1) {
+        return PULL_RESP_BUILD_TOO_LARGE;
+    }
+
+    size_t pkt_len = fixed_len + payload_len;
+    uint8_t *pkt = malloc(pkt_len + 1);
+    if (!pkt) {
+        return PULL_RESP_BUILD_NO_MEMORY;
+    }
+
+    pkt[0] = PROTOCOL_VERSION;
+    pkt[1] = (uint8_t)((token >> 8) & 0xff);
+    pkt[2] = (uint8_t)(token & 0xff);
+    pkt[3] = PKT_PULL_RESP;
+
+    size_t json_offset = SEMTECH_PULL_RESP_HEADER_SIZE;
+    memcpy(pkt + json_offset, PULL_RESP_JSON_PREFIX, prefix_len);
+    json_offset += prefix_len;
+    memcpy(pkt + json_offset, payload, payload_len);
+    json_offset += payload_len;
+    memcpy(pkt + json_offset, PULL_RESP_JSON_SUFFIX, suffix_len);
+    pkt[pkt_len] = '\0';
+
+    JSON_Value *root = json_parse_string(
+        (const char *)(pkt + SEMTECH_PULL_RESP_HEADER_SIZE));
+    JSON_Object *root_obj = root ? json_value_get_object(root) : NULL;
+    JSON_Object *txpk_obj = root_obj ? json_object_get_object(root_obj, "txpk") : NULL;
+    if (!txpk_obj) {
+        json_value_free(root);
+        free(pkt);
+        return PULL_RESP_BUILD_INVALID_JSON;
+    }
+    json_value_free(root);
+
+    *pkt_out = pkt;
+    *pkt_len_out = pkt_len;
+    return PULL_RESP_BUILD_OK;
+}
 
 /* Read entire file into a NUL-terminated heap buffer (PEM needs the '\0'
  * because esp-mqtt determines PEM length via strlen when *_len == 0). */
@@ -204,11 +272,11 @@ void pkt_fwd_target_override_hook(char *serv_addr, char *serv_port_up, char *ser
  * Bridge UDP -> MQTT (uplink) worker
  *
  * Recv PUSH_DATA on sock_up, immediately ACK so pkt_fwd's 100 ms timeout
- * doesn't fire, then publish the payload JSON to /gdx61/{username}/ns/up/gw/{gw_id}. */
+ * doesn't fire, then publish the payload JSON to /gd6/{username}/ns/up/gw/{gw_id}. */
 static void udp_up_task(void *arg)
 {
     (void)arg;
-    uint8_t *buf = malloc(UDP_RX_BUFSIZE);
+    uint8_t *buf = heap_caps_malloc(UDP_RX_BUFSIZE, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     if (!buf) { ESP_LOGE(TAG, "udp_up: out of memory"); vTaskDelete(NULL); return; }
 
     while (!s.udp_stop) {
@@ -223,7 +291,7 @@ static void udp_up_task(void *arg)
             vTaskDelay(pdMS_TO_TICKS(50));
             continue;
         }
-        if (n < UDP_HEADER_SIZE) continue;
+        if (n < SEMTECH_DATA_HEADER_SIZE) continue;
 
         uint8_t version = buf[0];
         uint8_t pkt_id  = buf[3];
@@ -243,8 +311,8 @@ static void udp_up_task(void *arg)
             status_unlock();
 
             /* Publish payload (after the 12-byte header). */
-            const char *payload = (const char *)(buf + UDP_HEADER_SIZE);
-            int payload_len = n - UDP_HEADER_SIZE;
+            const char *payload = (const char *)(buf + SEMTECH_DATA_HEADER_SIZE);
+            int payload_len = n - SEMTECH_DATA_HEADER_SIZE;
             if (payload_len <= 0) continue;
 
             if (s.mqtt && s.broker_connected) {
@@ -265,7 +333,7 @@ static void udp_up_task(void *arg)
             ESP_LOGD(TAG, "udp_up: ignoring pkt id %u", pkt_id);
         }
     }
-    free(buf);
+    heap_caps_free(buf);
     ESP_LOGI(TAG, "udp_up task exiting");
     s.task_up = NULL;
     vTaskDelete(NULL);
@@ -280,7 +348,7 @@ static void udp_up_task(void *arg)
 static void udp_dn_task(void *arg)
 {
     (void)arg;
-    uint8_t *buf = malloc(UDP_RX_BUFSIZE);
+    uint8_t *buf = heap_caps_malloc(UDP_RX_BUFSIZE, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     if (!buf) { ESP_LOGE(TAG, "udp_dn: out of memory"); vTaskDelete(NULL); return; }
 
     while (!s.udp_stop) {
@@ -319,7 +387,7 @@ static void udp_dn_task(void *arg)
             ESP_LOGD(TAG, "udp_dn: ignoring pkt id %u", pkt_id);
         }
     }
-    free(buf);
+    heap_caps_free(buf);
     ESP_LOGI(TAG, "udp_dn task exiting");
     s.task_dn = NULL;
     vTaskDelete(NULL);
@@ -394,24 +462,22 @@ static void mqtt_event_handler(void *handler_args, esp_event_base_t base,
             break;
         }
 
-        /* Build [12B header][payload]. token: random; mac: gateway MAC big-endian. */
-        size_t pkt_len = UDP_HEADER_SIZE + (size_t)ev->data_len;
-        uint8_t *pkt = malloc(pkt_len);
-        if (!pkt) {
-            ESP_LOGE(TAG, "downlink: oom for %u bytes", (unsigned)pkt_len);
+        uint16_t token = (uint16_t)esp_random();
+        uint8_t *pkt = NULL;
+        size_t pkt_len = 0;
+        pull_resp_build_result_t build_result = build_pull_resp(
+            ev->data, (size_t)ev->data_len, token, &pkt, &pkt_len);
+        if (build_result != PULL_RESP_BUILD_OK) {
+            if (build_result == PULL_RESP_BUILD_INVALID_JSON) {
+                ESP_LOGW(TAG, "downlink: invalid txpk JSON");
+            } else if (build_result == PULL_RESP_BUILD_TOO_LARGE) {
+                ESP_LOGW(TAG, "downlink: payload too large");
+            } else {
+                ESP_LOGE(TAG, "downlink: out of memory");
+            }
             status_lock(); s.cnt_publish_err++; status_unlock();
             break;
         }
-        uint16_t token = (uint16_t)esp_random();
-        pkt[0] = PROTOCOL_VERSION;
-        pkt[1] = (token >> 8) & 0xff;
-        pkt[2] =  token       & 0xff;
-        pkt[3] = PKT_PULL_RESP;
-        /* MAC bytes 4..11 (big-endian, matches lora_pkt_fwd.c) */
-        for (int i = 0; i < 8; i++) {
-            pkt[4 + i] = (uint8_t)((s.gateway_mac >> (8 * (7 - i))) & 0xff);
-        }
-        memcpy(pkt + UDP_HEADER_SIZE, ev->data, ev->data_len);
 
         /* Must send from sock_dn (source port == local_port_dn) so pkt_fwd's
          * connect()ed sock_down will accept the reply. */
@@ -531,6 +597,7 @@ static esp_err_t start_mqtt(void)
     cfg.task.stack_size = 6144;
     cfg.buffer.size     = 8192;
     cfg.buffer.out_size = 4096;
+    cfg.outbox.limit = GD6_MQTT_OUTBOX_LIMIT_BYTES;
 
     if (uri_uses_tls(s.cfg.broker_uri)) {
         if (s.cfg.tls.use_bundle) {
@@ -626,7 +693,7 @@ esp_err_t mqtt_bridge_start(void)
         return ESP_OK;
     }
 
-    /* Resolve gateway_ID (used for topic + downlink frame MAC). */
+    /* Resolve gateway_ID (used for topics and the default MQTT client ID). */
     if (load_gateway_id(s.gateway_id, sizeof(s.gateway_id), &s.gateway_mac) != ESP_OK) {
         ESP_LOGE(TAG, "cannot read gateway_ID; bridge cannot start");
         s.running = false;

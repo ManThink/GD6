@@ -6,6 +6,7 @@
 
 #include "freertos/FreeRTOS.h"
 #include "freertos/event_groups.h"
+#include "freertos/semphr.h"
 #include "freertos/task.h"
 
 #include "esp_log.h"
@@ -30,6 +31,7 @@ static esp_netif_t        *s_sta_netif      = NULL;
 static volatile bool       s_sta_connected  = false;
 static volatile bool       s_sta_enabled    = false;
 static volatile bool       s_wifi_enabled   = true;
+static SemaphoreHandle_t   s_apply_mtx      = NULL;
 
 /* ---- Defaults (used when SPIFFS config is unavailable) ---- */
 #define WIFI_AP_DEFAULT_SSID         "LGW-Config"
@@ -70,7 +72,10 @@ static void wifi_event_cb(void *arg, esp_event_base_t base, int32_t id, void *da
     }
     case WIFI_EVENT_STA_START:
         ESP_LOGI(TAG, "STA start");
-        break;  /* connection is initiated explicitly in init / config_save */
+        if (s_sta_enabled && s_wifi_enabled) {
+            esp_wifi_connect();
+        }
+        break;
     case WIFI_EVENT_STA_CONNECTED:
         ESP_LOGI(TAG, "STA connected to AP");
         break;
@@ -186,6 +191,57 @@ static bool load_wifi_enabled(void)
     return en;
 }
 
+static void apply_lock(void)
+{
+    if (!s_apply_mtx) {
+        s_apply_mtx = xSemaphoreCreateMutex();
+    }
+    if (s_apply_mtx) {
+        xSemaphoreTake(s_apply_mtx, portMAX_DELAY);
+    }
+}
+
+static void apply_unlock(void)
+{
+    if (s_apply_mtx) {
+        xSemaphoreGive(s_apply_mtx);
+    }
+}
+
+/* 从 wifi_ap.json 装入 STA 凭据并写入驱动，不发起连接。
+ * 必须在 esp_wifi_start() 之前调用，以便 WIFI_EVENT_STA_START 能立刻连接。 */
+static void sta_prepare_from_storage(void)
+{
+    char sta_ssid[33] = {0};
+    char sta_pw[65] = {0};
+    bool sta_en = false;
+    wifi_sta_config_load(sta_ssid, sizeof(sta_ssid), sta_pw, sizeof(sta_pw), &sta_en);
+    s_sta_enabled = (sta_en && sta_ssid[0]);
+    if (!s_sta_enabled) {
+        return;
+    }
+    wifi_config_t sta_cfg = {0};
+    strncpy((char *)sta_cfg.sta.ssid, sta_ssid, sizeof(sta_cfg.sta.ssid) - 1);
+    strncpy((char *)sta_cfg.sta.password, sta_pw, sizeof(sta_cfg.sta.password) - 1);
+    esp_err_t err = esp_wifi_set_config(WIFI_IF_STA, &sta_cfg);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "STA set_config: %s", esp_err_to_name(err));
+    }
+}
+
+static void sta_connect_if_enabled(void)
+{
+    if (!s_sta_enabled || !s_wifi_enabled) {
+        return;
+    }
+    esp_err_t err = esp_wifi_connect();
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "STA connect: %s", esp_err_to_name(err));
+        return;
+    }
+    ESP_LOGI(TAG, "WiFi STA connecting");
+}
+
 /* ---- public API ---- */
 esp_err_t wifi_ap_init(void)
 {
@@ -197,6 +253,14 @@ esp_err_t wifi_ap_init(void)
     esp_err_t err = ESP_OK;
     s_ap_event_grp = xEventGroupCreate();
     if (!s_ap_event_grp) return ESP_ERR_NO_MEM;
+    if (!s_apply_mtx) {
+        s_apply_mtx = xSemaphoreCreateMutex();
+        if (!s_apply_mtx) {
+            vEventGroupDelete(s_ap_event_grp);
+            s_ap_event_grp = NULL;
+            return ESP_ERR_NO_MEM;
+        }
+    }
 
     /* 1. Load config (SPIFFS may not be mounted yet — use defaults) */
     char ssid[33]     = {0};
@@ -273,29 +337,16 @@ esp_err_t wifi_ap_init(void)
 
     /* 7. Start — only when wifi_enabled; otherwise keep stack ready but radio off */
     s_wifi_enabled = load_wifi_enabled();
+    sta_prepare_from_storage();
     if (s_wifi_enabled) {
         err = esp_wifi_start();
         if (err != ESP_OK) {
             ESP_LOGE(TAG, "esp_wifi_start: %s", esp_err_to_name(err));
             goto fail;
         }
+        sta_connect_if_enabled();
     } else {
         ESP_LOGW(TAG, "WiFi disabled by config (wifi_enabled=false); radio not started");
-    }
-
-    /* 8. Bring up STA uplink if configured AND wifi enabled */
-    {
-        char sta_ssid[33] = {0}; char sta_pw[65] = {0}; bool sta_en = false;
-        wifi_sta_config_load(sta_ssid, sizeof(sta_ssid), sta_pw, sizeof(sta_pw), &sta_en);
-        s_sta_enabled = (sta_en && sta_ssid[0]);
-        if (s_wifi_enabled && sta_en && sta_ssid[0]) {
-            wifi_config_t sta_cfg = {0};
-            strncpy((char *)sta_cfg.sta.ssid, sta_ssid, sizeof(sta_cfg.sta.ssid) - 1);
-            strncpy((char *)sta_cfg.sta.password, sta_pw, sizeof(sta_cfg.sta.password) - 1);
-            esp_wifi_set_config(WIFI_IF_STA, &sta_cfg);
-            esp_wifi_connect();
-            ESP_LOGI(TAG, "WiFi STA connecting to SSID=%s", sta_ssid);
-        }
     }
 
     s_initialized = true;
@@ -386,6 +437,7 @@ static void ap_reapply_task(void *arg)
      * current AP association before we tear it down. */
     vTaskDelay(pdMS_TO_TICKS(500));
 
+    apply_lock();
     esp_wifi_stop();
 
     char ssid[33] = {0};
@@ -408,14 +460,18 @@ static void ap_reapply_task(void *arg)
         ESP_LOGW(TAG, "ap_reapply: WiFi disabled, config saved but radio left off");
         goto done;
     }
+    /* start 前装入 STA，避免 AP 停电台后丢失上行；STA_START 也会再连一次。 */
+    sta_prepare_from_storage();
     err = esp_wifi_start();
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "deferred esp_wifi_start: %s", esp_err_to_name(err));
         goto done;
     }
+    sta_connect_if_enabled();
     ESP_LOGI(TAG, "WiFi AP config applied: SSID=%s channel=%d", ssid, a->channel);
 
 done:
+    apply_unlock();
     free(a);
     vTaskDelete(NULL);
 }
@@ -423,6 +479,13 @@ done:
 esp_err_t wifi_ap_config_save(const char *password,
                               uint8_t channel, uint8_t max_conn)
 {
+    char old_pw[65] = {0};
+    uint8_t old_ch = WIFI_AP_DEFAULT_CHANNEL;
+    uint8_t old_max = WIFI_AP_DEFAULT_MAX_CONN;
+    bool had_old = load_ap_settings_from_file(old_pw, sizeof(old_pw), &old_ch, &old_max);
+    bool pw_changed = (password && password[0] && strcmp(old_pw, password) != 0);
+    bool ap_radio_changed = !had_old || old_ch != channel || old_max != max_conn || pw_changed;
+
     /* Read existing file so we PRESERVE the wifi_sta section (and any other
      * siblings) instead of clobbering them with a fresh object. */
     JSON_Value *root = json_parse_file("/spiffs/wifi_ap.json");
@@ -448,6 +511,11 @@ esp_err_t wifi_ap_config_save(const char *password,
     if (s != JSONSuccess) {
         ESP_LOGE(TAG, "failed to write wifi_ap.json");
         return ESP_FAIL;
+    }
+
+    if (!ap_radio_changed) {
+        ESP_LOGI(TAG, "AP config unchanged, skip radio reapply");
+        return ESP_OK;
     }
 
     /* Defer the AP stop/start so the calling HTTP handler can flush its
@@ -496,23 +564,14 @@ esp_err_t wifi_set_enabled(bool en, bool persist)
 
     if (en) {
         s_wifi_enabled = true;   /* set before start so disconnect cb won't bail early */
+        sta_prepare_from_storage();
         esp_err_t err = esp_wifi_start();
         if (err != ESP_OK) {
             s_wifi_enabled = false;   /* rollback on failure */
             ESP_LOGE(TAG, "wifi_set_enabled start: %s", esp_err_to_name(err));
             return err;
         }
-        /* (re)connect STA if configured */
-        char sta_ssid[33] = {0}; char sta_pw[65] = {0}; bool sta_en = false;
-        wifi_sta_config_load(sta_ssid, sizeof(sta_ssid), sta_pw, sizeof(sta_pw), &sta_en);
-        s_sta_enabled = (sta_en && sta_ssid[0]);
-        if (s_sta_enabled) {
-            wifi_config_t sta_cfg = {0};
-            strncpy((char *)sta_cfg.sta.ssid, sta_ssid, sizeof(sta_cfg.sta.ssid) - 1);
-            strncpy((char *)sta_cfg.sta.password, sta_pw, sizeof(sta_cfg.sta.password) - 1);
-            esp_wifi_set_config(WIFI_IF_STA, &sta_cfg);
-            esp_wifi_connect();
-        }
+        sta_connect_if_enabled();
         ESP_LOGI(TAG, "WiFi enabled (radio started)");
     } else {
         /* Clear flags BEFORE stop so the disconnect callback won't reconnect. */
@@ -597,17 +656,49 @@ static void sta_reapply_task(void *arg)
     /* Let the HTTP handler flush its response before we tear the link down. */
     vTaskDelay(pdMS_TO_TICKS(500));
 
+    apply_lock();
+
+    /* 以刚写入的 wifi_ap.json 为准：控制台只启用 STA、不改 ssid/密码时，
+     * 请求里 password（有时连 ssid）为空，不能用空字段覆盖已存凭据。 */
+    char ssid[33] = {0};
+    char password[65] = {0};
+    bool enabled = false;
+    wifi_sta_config_load(ssid, sizeof(ssid), password, sizeof(password), &enabled);
+    if (!ssid[0] && a->ssid[0]) {
+        strncpy(ssid, a->ssid, sizeof(ssid) - 1);
+    }
+    if (!password[0] && a->password[0]) {
+        strncpy(password, a->password, sizeof(password) - 1);
+    }
+    if (a->enabled) {
+        enabled = true;
+    }
+
     s_sta_connected = false;
-    s_sta_enabled = (a->enabled && a->ssid[0]);
+    /* 先禁止自动重连，避免 disconnect 回调抢先 connect 导致 set_config 失败。 */
+    s_sta_enabled = false;
     esp_wifi_disconnect();
 
-    if (a->enabled && a->ssid[0]) {
+    if (enabled && ssid[0]) {
         wifi_config_t sta_cfg = {0};
-        strncpy((char *)sta_cfg.sta.ssid, a->ssid, sizeof(sta_cfg.sta.ssid) - 1);
-        strncpy((char *)sta_cfg.sta.password, a->password, sizeof(sta_cfg.sta.password) - 1);
+        (void)esp_wifi_get_config(WIFI_IF_STA, &sta_cfg);
+        strncpy((char *)sta_cfg.sta.ssid, ssid, sizeof(sta_cfg.sta.ssid) - 1);
+        if (password[0]) {
+            strncpy((char *)sta_cfg.sta.password, password, sizeof(sta_cfg.sta.password) - 1);
+        }
         esp_err_t err = esp_wifi_set_config(WIFI_IF_STA, &sta_cfg);
         if (err != ESP_OK) {
             ESP_LOGE(TAG, "deferred STA set_config: %s", esp_err_to_name(err));
+            goto done;
+        }
+        s_sta_enabled = true;
+        if (!s_wifi_enabled) {
+            ESP_LOGW(TAG, "STA config saved; WiFi radio off");
+            goto done;
+        }
+        err = esp_wifi_start();
+        if (err != ESP_OK) {
+            ESP_LOGE(TAG, "deferred STA start: %s", esp_err_to_name(err));
             goto done;
         }
         err = esp_wifi_connect();
@@ -615,12 +706,13 @@ static void sta_reapply_task(void *arg)
             ESP_LOGE(TAG, "deferred STA connect: %s", esp_err_to_name(err));
             goto done;
         }
-        ESP_LOGI(TAG, "WiFi STA config applied: SSID=%s", a->ssid);
+        ESP_LOGI(TAG, "WiFi STA config applied: SSID=%s", ssid);
     } else {
         ESP_LOGI(TAG, "WiFi STA disabled");
     }
 
 done:
+    apply_unlock();
     free(a);
     vTaskDelete(NULL);
 }
@@ -662,11 +754,18 @@ esp_err_t wifi_sta_config_save(const char *ssid, const char *password, bool enab
         return ESP_FAIL;
     }
 
-    /* Defer disconnect/reconnect so the HTTP response can flush first. */
+    /* 落盘后再回读，请求省略的 ssid/密码用文件里的已存值填充。 */
     sta_reapply_args_t *args = calloc(1, sizeof(*args));
     if (!args) return ESP_ERR_NO_MEM;
-    if (ssid)   strncpy(args->ssid,     ssid,   sizeof(args->ssid)     - 1);
-    strncpy(args->password, eff_pw, sizeof(args->password) - 1);
+    wifi_sta_config_load(args->ssid, sizeof(args->ssid),
+                         args->password, sizeof(args->password),
+                         NULL);
+    if (!args->ssid[0] && ssid && ssid[0]) {
+        strncpy(args->ssid, ssid, sizeof(args->ssid) - 1);
+    }
+    if (!args->password[0] && eff_pw[0]) {
+        strncpy(args->password, eff_pw, sizeof(args->password) - 1);
+    }
     args->enabled = enabled;
 
     if (xTaskCreatePinnedToCore(sta_reapply_task, "sta_reapply", 4096, args, 4, NULL, tskNO_AFFINITY) != pdPASS) {

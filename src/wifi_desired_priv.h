@@ -24,21 +24,38 @@ typedef enum {
     WIFI_PLAN_RF_OFF_DEFER,
 } wifi_apply_kind_t;
 
+/* 执行现场：不入库、不进 GET。 */
 typedef struct {
+    bool stack_up;
+    bool softap_started;
+    bool defer_pending;
+} wifi_desired_scene_t;
+
+typedef enum {
+    WIFI_VERDICT_FAIL = 0,
+    WIFI_VERDICT_APPLY_NOW,
+    WIFI_VERDICT_APPLY_DEFER,
+    WIFI_VERDICT_IDLE,
+} wifi_desired_verdict_action_t;
+
+typedef struct {
+    wifi_desired_verdict_action_t action;
     wifi_apply_kind_t kind;
-} wifi_apply_plan_t;
+} wifi_desired_verdict_t;
 
 void wifi_desired_set_store_path(const char *path);
-const char *wifi_desired_store_path(void);
 void wifi_desired_load(wifi_desired_state_t *out);
 
 esp_err_t wifi_desired_commit(const wifi_desired_patch_t *patch,
+                              const wifi_desired_scene_t *scene,
                               wifi_desired_state_t *out_state,
-                              wifi_apply_plan_t *out_plan);
+                              wifi_desired_view_t *out_view,
+                              wifi_desired_verdict_t *out_verdict);
 
 #ifndef WIFI_DESIRED_HOST_TEST
+void wifi_desired_capture_scene(wifi_desired_scene_t *scene);
 esp_err_t wifi_desired_execute(const wifi_desired_state_t *state,
-                               const wifi_apply_plan_t *plan);
+                               const wifi_desired_verdict_t *verdict);
 #endif
 
 #ifdef __cplusplus

@@ -33,7 +33,10 @@ static volatile bool       s_sta_connected  = false;
 static volatile bool       s_sta_enabled    = false;
 static volatile bool       s_wifi_enabled   = true;
 static SemaphoreHandle_t   s_apply_mtx      = NULL;
-static volatile bool       s_exec_pending   = false;
+static volatile bool       s_defer_task_running = false;
+static volatile bool       s_defer_valid    = false;
+static wifi_apply_kind_t   s_defer_kind     = WIFI_PLAN_UNCHANGED;
+static wifi_desired_state_t s_defer_state;
 
 /* ---- Defaults (used when SPIFFS config is unavailable) ---- */
 #define WIFI_AP_DEFAULT_SSID         "LGW-Config"
@@ -360,7 +363,7 @@ esp_err_t wifi_ap_init(void)
         goto fail;
     }
 
-    /* 6. Set APSTA mode; 射频 start 与 Soft-AP/STA 配置由期望态执行完成。 */
+    /* 6. Set APSTA mode；射频 start 与 Soft-AP 参数、STA 启用、STA 凭据由期望态执行完成。 */
     err = esp_wifi_set_mode(WIFI_MODE_APSTA);
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "esp_wifi_set_mode: %s", esp_err_to_name(err));
@@ -519,44 +522,64 @@ esp_err_t wifi_scan(wifi_scan_entry_t *out, uint16_t *count, uint16_t max)
     return e;
 }
 
+void wifi_desired_capture_scene(wifi_desired_scene_t *scene)
+{
+    if (!scene) return;
+    scene->stack_up = s_initialized;
+    scene->softap_started = wifi_ap_is_started();
+    scene->defer_pending = s_defer_task_running || s_defer_valid;
+}
+
 static void wifi_desired_exec_task(void *arg)
 {
-    wifi_apply_kind_t kind = *(wifi_apply_kind_t *)arg;
-    free(arg);
+    (void)arg;
     vTaskDelay(pdMS_TO_TICKS(500));
     apply_lock();
-    s_exec_pending = false;
-    wifi_desired_state_t st;
-    wifi_desired_load(&st);
-    apply_from_state(&st, kind);
+    if (s_defer_valid) {
+        wifi_apply_kind_t kind = s_defer_kind;
+        wifi_desired_state_t st = s_defer_state;
+        s_defer_valid = false;
+        apply_from_state(&st, kind);
+    }
+    s_defer_task_running = false;
     apply_unlock();
     vTaskDelete(NULL);
 }
 
 esp_err_t wifi_desired_execute(const wifi_desired_state_t *state,
-                               const wifi_apply_plan_t *plan)
+                               const wifi_desired_verdict_t *verdict)
 {
-    if (!state || !plan) return ESP_ERR_INVALID_ARG;
-    if (plan->kind == WIFI_PLAN_UNCHANGED) return ESP_OK;
-    if (!s_initialized) return ESP_OK;
+    if (!state || !verdict) return ESP_ERR_INVALID_ARG;
+    if (verdict->action == WIFI_VERDICT_IDLE) return ESP_OK;
+    if (verdict->action == WIFI_VERDICT_FAIL) return ESP_FAIL;
 
-    if (plan->kind == WIFI_PLAN_STA_NOW || plan->kind == WIFI_PLAN_RF_ON_NOW ||
-        (plan->kind == WIFI_PLAN_RF_OFF_DEFER && !wifi_ap_is_started())) {
+    if (verdict->action == WIFI_VERDICT_APPLY_NOW) {
         apply_lock();
-        apply_from_state(state, plan->kind);
+        s_defer_valid = false;
+        apply_from_state(state, verdict->kind);
         apply_unlock();
         return ESP_OK;
     }
 
-    if (s_exec_pending) return ESP_OK;
-    wifi_apply_kind_t *kind = malloc(sizeof(*kind));
-    if (!kind) return ESP_ERR_NO_MEM;
-    *kind = plan->kind;
-    s_exec_pending = true;
+    if (verdict->action != WIFI_VERDICT_APPLY_DEFER)
+        return ESP_ERR_INVALID_ARG;
+
+    apply_lock();
+    s_defer_state = *state;
+    s_defer_kind = verdict->kind;
+    s_defer_valid = true;
+    bool need_task = !s_defer_task_running;
+    if (need_task) s_defer_task_running = true;
+    apply_unlock();
+
+    if (!need_task) return ESP_OK;
+
     if (xTaskCreatePinnedToCore(wifi_desired_exec_task, "wifi_desired", 4096,
-                                kind, 4, NULL, tskNO_AFFINITY) != pdPASS) {
-        s_exec_pending = false;
-        free(kind);
+                                NULL, 4, NULL, tskNO_AFFINITY) != pdPASS) {
+        apply_lock();
+        s_defer_task_running = false;
+        s_defer_valid = false;
+        apply_unlock();
         ESP_LOGE(TAG, "failed to schedule apply");
         return ESP_FAIL;
     }
@@ -577,6 +600,9 @@ esp_err_t wifi_desired_boot(void)
     }
 
     /* 开机同步实现已存期望态，不推迟；空补丁提交不是开机入口。 */
-    wifi_apply_plan_t plan = { .kind = WIFI_PLAN_RF_ON_NOW };
-    return wifi_desired_execute(&st, &plan);
+    wifi_desired_verdict_t verdict = {
+        .action = WIFI_VERDICT_APPLY_NOW,
+        .kind = WIFI_PLAN_RF_ON_NOW,
+    };
+    return wifi_desired_execute(&st, &verdict);
 }

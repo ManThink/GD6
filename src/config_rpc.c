@@ -616,6 +616,15 @@ static esp_err_t cr_wifi_set(const char *body, char **resp, int *status)
     if (sta_in) {
         p.has_sta = true;
         if (json_has(sta_in, "enabled")) {
+            JSON_Value *sev = json_object_get_value(sta_in, "enabled");
+            if (!sev || json_value_get_type(sev) != JSONBoolean) {
+                json_value_free(in);
+                JSON_Value *r = json_value_init_object();
+                JSON_Object *ro = json_value_get_object(r);
+                json_object_set_boolean(ro, "applied", false);
+                json_object_set_string(ro, "error", "sta.enabled must be boolean");
+                return respond(resp, status, 400, r);
+            }
             p.sta.has_enabled = true;
             p.sta.enabled = json_object_get_boolean(sta_in, "enabled") == 1;
         }

@@ -293,12 +293,12 @@ When `power_on` changes, the route manager is updated and W5500 power is switche
 
 | Field | Type | Rules |
 | --- | --- | --- |
-| `enabled` | boolean | Optional; the only Wi-Fi field with strict type checking |
-| `ssid` | string | Optional backward-compatibility field; accepted but ignored, and cannot update the AP SSID |
-| `password` | string | SET-only; a non-empty value updates the AP password, while an empty string retains the old password; the fixed `char[65]` buffer retains at most 64 bytes |
+| `enabled` | boolean | Optional; must be a boolean when present |
+| `ssid` | string | Optional backward-compatibility field; accepted but ignored, and cannot update the Soft-AP SSID |
+| `password` | string | SET-only; a non-empty value updates the Soft-AP password, while an empty string retains the old password; the fixed `char[65]` buffer retains at most 64 bytes |
 | `channel` | number | Optional; the RPC layer converts it directly to `uint8_t`; clients should use a valid Wi-Fi channel |
 | `max_connections` | number | Optional; the RPC layer converts it directly to `uint8_t`; clients should use a positive integer |
-| `sta.enabled` | boolean | Field inside the STA object; not strictly type-checked. If omitted, the stored STA-enabled flag is left unchanged and this reconfiguration uses the value read back from storage |
+| `sta.enabled` | boolean | Field inside the STA object; must be a boolean when present. If omitted, the stored STA-enabled flag is left unchanged |
 | `sta.ssid` | string | A non-empty value updates the persistent SSID. If omitted or empty, the stored SSID is left unchanged and this reconfiguration uses the value read back from storage. An empty string does not disable STA |
 | `sta.password` | string | SET-only; when omitted or empty, both the file and this reconfiguration use the old password; it cannot be cleared with an empty string |
 
@@ -326,13 +326,14 @@ When `power_on` changes, the route manager is updated and W5500 power is switche
 #### Validation and Preservation Rules
 
 - `enabled` is not boolean: `400`, with `error="enabled must be boolean"`.
-- AP configuration save failure or Wi-Fi start/stop failure: `500`.
+- `sta.enabled` is not boolean: `400`, with `error="sta.enabled must be boolean"`.
+- Soft-AP / desired-state save failure or Wi-Fi start/stop failure: `500`.
 - Other fields have no uniform type or range rejection; clients should strictly send the types shown in the table.
-- An empty AP password does not clear the old password; send a non-empty new password to change it.
-- The AP SSID is a read-only derived value. It is normally generated from the Gateway ID in `global_conf.json` as `GD6-{UPPERCASE_GATEWAY_ID}` and falls back to `LGW-Config` only when the Gateway ID is missing or invalid. The legacy top-level `ssid` field is accepted but ignored and cannot change the AP SSID.
-- Before writing to disk, AP SET silently truncates only the password to 64 bytes, without returning `400`. This is a byte limit, not a Unicode character count. An oversized UTF-8 value may be cut in the middle of a multibyte character, so clients must limit the encoded length.
-- Soft-AP / STA SSID and password are truncated at 32 / 64 bytes on desired-state commit (`WIFI_DESIRED_SSID_CAP` / `WIFI_DESIRED_PASSWORD_CAP`, including NUL). GET and runtime use the same limits. Clients should apply safe 32/64-byte limits to both AP and STA values.
-- `sta` is a field-level merge object (see `docs/adr/0001-wifi-sta-field-merge.md`). When a request contains `sta`, only an explicit `enabled` and non-empty `ssid`/`password` values are overwritten. An omitted or empty `ssid`/`password` keeps the stored STA credentials; an omitted `enabled` keeps the stored STA-enabled flag. After the merge: if STA is enabled and the stored SSID is non-empty, association starts immediately; otherwise it does not associate. A defer of about 500 ms happens only when this change would tear down the current Soft-AP association (Soft-AP parameters change while the radio stays on, or the radio is turned off).
+- An empty Soft-AP password does not clear the old password; send a non-empty new password to change it.
+- The Soft-AP SSID is a read-only derived value. It is normally generated from the Gateway ID in `global_conf.json` as `GD6-{UPPERCASE_GATEWAY_ID}` and falls back to `LGW-Config` only when the Gateway ID is missing or invalid. The legacy top-level `ssid` field is accepted but ignored and cannot change the Soft-AP SSID.
+- Before writing to disk, Soft-AP SET silently truncates only the password to 64 bytes, without returning `400`. This is a byte limit, not a Unicode character count. An oversized UTF-8 value may be cut in the middle of a multibyte character, so clients must limit the encoded length.
+- Soft-AP / STA SSID and password are truncated at 32 / 64 bytes on desired-state commit (`WIFI_DESIRED_SSID_CAP` / `WIFI_DESIRED_PASSWORD_CAP`, including NUL). GET and runtime use the same limits. Clients should apply safe 32/64-byte limits to both Soft-AP and STA values.
+- `sta` is a field-level merge object (see `docs/adr/0001-wifi-sta-field-merge.md`). When a request contains `sta`, only an explicit `enabled` and non-empty `ssid`/`password` values are overwritten. An omitted or empty `ssid`/`password` keeps the stored STA credentials; an omitted `enabled` keeps the stored STA-enabled flag. After the merge: if STA is enabled and the stored SSID is non-empty, association starts immediately; otherwise it does not associate. A defer of about 500 ms happens only when this change would tear down the current Soft-AP association (Soft-AP parameters change while the radio stays on and Soft-AP is started, or the radio is turned off and Soft-AP is started).
 - To disable STA while keeping credentials, send `sta.enabled=false`. To turn off the Wi-Fi radio shared by Soft-AP and STA, send the top-level `enabled=false`. There is no "STA enabled but do not associate" operator, and an empty string cannot forget credentials. Clearing credentials requires a factory reset or overwriting with a new non-empty SSID.
 - Clients may send only the fields they intend to change. For example, to turn STA on: `{"sta":{"enabled":true}}` (associate using stored credentials); to change the network without touching the enable flag: `{"sta":{"ssid":"<ssid>","password":"<password>"}}`. The password may be omitted to reuse the stored password, but only after confirming that the device already has the correct value. A non-empty `ssid` must still be at most 32 bytes.
 

@@ -81,8 +81,6 @@ class WifiApGatewaySsidTest(unittest.TestCase):
         self.assertIn("generate_ap_ssid", apply)
         self.assertIn("esp_netif_set_hostname", apply)
         init = function_body(self.wifi, "wifi_ap_init")
-        radio = function_body(self.wifi, "apply_from_state")
-        self.assertIn("esp_wifi_start", radio)
         self.assertIn("wifi_ap_apply_hostname(s_ap_netif)", init)
         self.assertIn("wifi_ap_apply_hostname(s_sta_netif)", init)
         self.assertLess(

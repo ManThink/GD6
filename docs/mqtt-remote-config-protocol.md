@@ -293,12 +293,12 @@ Remote Config MQTT 连接成功后立即向现有 `topic_resp` 发布一次综�
 
 | 字段 | 类型 | 规则 |
 | --- | --- | --- |
-| `enabled` | boolean | 可选；唯一做严格类型检查的 Wi-Fi 字段 |
-| `ssid` | string | 可选；为向后兼容字段，接受但忽略，不能更新 AP SSID |
-| `password` | string | SET-only；非空时更新 AP 密码，空串保留旧密码；固定 `char[65]` 缓冲最多保留 64 bytes |
+| `enabled` | boolean | 可选；出现时必须是 boolean |
+| `ssid` | string | 可选；为向后兼容字段，接受但忽略，不能更新 Soft-AP SSID |
+| `password` | string | SET-only；非空时更新 Soft-AP 密码，空串保留旧密码；固定 `char[65]` 缓冲最多保留 64 bytes |
 | `channel` | number | 可选；RPC 层直接转为 `uint8_t`，客户端应使用合法 Wi-Fi 信道 |
 | `max_connections` | number | 可选；RPC 层直接转为 `uint8_t`，客户端应使用正整数 |
-| `sta.enabled` | boolean | STA 对象内字段；未做严格类型检查；省略时不改已存 STA 启用，本次重配使用回读值 |
+| `sta.enabled` | boolean | STA 对象内字段；出现时必须是 boolean；省略时不改已存 STA 启用 |
 | `sta.ssid` | string | 非空时更新持久化 SSID；省略或空串不改已存 SSID，本次重配使用回读值。空串不是禁用 |
 | `sta.password` | string | SET-only；省略或空串时文件和本次重配均使用旧密码；不能通过空串清除 |
 
@@ -326,15 +326,16 @@ Remote Config MQTT 连接成功后立即向现有 `topic_resp` 发布一次综�
 #### 校验与保留规则
 
 - `enabled` 不是 boolean：`400`，`error="enabled must be boolean"`。
-- AP 配置保存失败或 Wi-Fi 启停失败：`500`。
+- `sta.enabled` 不是 boolean：`400`，`error="sta.enabled must be boolean"`。
+- Soft-AP / 期望态保存失败或 Wi-Fi 启停失败：`500`。
 - 其他字段没有统一的类型/范围拒绝，客户端应严格发送表中类型。
-- AP 空密码不清除旧密码；如需变更请发送非空新密码。
-- AP SSID 是只读派生值：正常情况下由 `global_conf.json` 的 GatewayID 生成 `GD6-{大写 GatewayID}`，仅 GatewayID 缺失或无效时回退为 `LGW-Config`；旧顶层 `ssid` 字段接受但忽略，不能改变 AP SSID。
-- AP SET 在写盘前只把密码静默截断为最多 64 bytes，不返回 `400`。这里是 byte 上限，不是 Unicode 字符数；超长 UTF-8 还可能在多字节字符中间截断，客户端必须在 UTF-8 编码后限制长度。
-- Soft-AP / STA 的 SSID 与密码在期望态提交时截断为最多 32 / 64 bytes（`WIFI_DESIRED_SSID_CAP` / `WIFI_DESIRED_PASSWORD_CAP` 含 NUL）。GET 与运行时使用同一上限。客户端应对 AP 和 STA 都采用 32/64-byte 安全上限。
-- `sta` 是字段级合并对象（见 `docs/adr/0001-wifi-sta-field-merge.md`）。请求包含 `sta` 时，只覆盖显式的 `enabled` 以及非空的 `ssid`/`password`。省略或空串的 `ssid`/`password` 保留已存 STA 凭据；省略 `enabled` 保留已存 STA 启用。合并后：STA 启用为真且回读 SSID 非空则立刻关联；否则不关联。仅当本次会拆掉当前 Soft-AP 关联（Soft-AP 参数变化且射频保持开，或关掉射频）时才推迟约 500 ms。
+- Soft-AP 空密码不清除旧密码；如需变更请发送非空新密码。
+- Soft-AP SSID 是只读派生值：正常情况下由 `global_conf.json` 的 GatewayID 生成 `GD6-{大写 GatewayID}`，仅 GatewayID 缺失或无效时回退为 `LGW-Config`；旧顶层 `ssid` 字段接受但忽略，不能改变 Soft-AP SSID。
+- Soft-AP SET 在写盘前只把密码静默截断为最多 64 bytes，不返回 `400`。这里是 byte 上限，不是 Unicode 字符数；超长 UTF-8 还可能在多字节字符中间截断，客户端必须在 UTF-8 编码后限制长度。
+- Soft-AP / STA 的 SSID 与密码在期望态提交时截断为最多 32 / 64 bytes（`WIFI_DESIRED_SSID_CAP` / `WIFI_DESIRED_PASSWORD_CAP` 含 NUL）。GET 与运行时使用同一上限。客户端应对 Soft-AP 和 STA 都采用 32/64-byte 安全上限。
+- `sta` 是字段级合并对象（见 `docs/adr/0001-wifi-sta-field-merge.md`）。请求包含 `sta` 时，只覆盖显式的 `enabled` 以及非空的 `ssid`/`password`。省略或空串的 `ssid`/`password` 保留已存 STA 凭据；省略 `enabled` 保留已存 STA 启用。合并后：STA 启用为真且回读 SSID 非空则立刻关联；否则不关联。仅当本次会拆掉当前 Soft-AP 关联（Soft-AP 参数变化且射频保持开且 Soft-AP 已 started，或关掉射频且 Soft-AP 已 started）时才推迟约 500 ms。
 - 禁用 STA 但保留凭据：发送 `sta.enabled=false`。关闭 Soft-AP 与 STA 共用的 Wi-Fi 射频：发送顶层 `enabled=false`。不提供「STA 启用为真但先不关联」，也不能用空串忘记凭据；清除凭据只能恢复出厂或写入新的非空 SSID。
-- 客户端可以只发送要改的字段。例如只打开 STA：`{"sta":{"enabled":true}}`（用已存凭据关联）；只换网且保持开关：`{"sta":{"ssid":"<ssid>","password":"<password>"}}`。有意沿用已存密码时可省略 `password`，但必须先确认设备已有正确密码。`ssid` 非空时仍不超过 32 bytes。
+- 客户端可以只发送要改的字段。例如只打开 STA：`{"sta":{"enabled":true}}`（用已存凭据关联）；只换网且保持 STA 启用：`{"sta":{"ssid":"<ssid>","password":"<password>"}}`。有意沿用已存密码时可省略 `password`，但必须先确认设备已有正确密码。`ssid` 非空时仍不超过 32 bytes。
 
 #### 成功响应
 

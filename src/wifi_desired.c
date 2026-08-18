@@ -26,11 +26,6 @@ void wifi_desired_set_store_path(const char *path)
     if (path && path[0]) s_store_path = path;
 }
 
-const char *wifi_desired_store_path(void)
-{
-    return s_store_path;
-}
-
 static void state_defaults(wifi_desired_state_t *st)
 {
     memset(st, 0, sizeof(*st));
@@ -67,10 +62,12 @@ static void load_state(wifi_desired_state_t *st)
     if (ap) {
         const char *pw = json_object_get_string(ap, "password");
         if (pw) copy_str(st->password, sizeof(st->password), pw);
-        double ch = json_object_get_number(ap, "channel");
-        if (ch > 0 && ch <= 13) st->channel = (uint8_t)ch;
-        double mc = json_object_get_number(ap, "max_connections");
-        if (mc > 0 && mc <= 10) st->max_connections = (uint8_t)mc;
+        JSON_Value *chv = json_object_get_value(ap, "channel");
+        if (chv && json_value_get_type(chv) == JSONNumber)
+            st->channel = (uint8_t)json_object_get_number(ap, "channel");
+        JSON_Value *mcv = json_object_get_value(ap, "max_connections");
+        if (mcv && json_value_get_type(mcv) == JSONNumber)
+            st->max_connections = (uint8_t)json_object_get_number(ap, "max_connections");
     }
 
     JSON_Object *sta = json_object_get_object(obj, "wifi_sta");
@@ -248,17 +245,48 @@ static void view_from_state(wifi_desired_view_t *view, const wifi_desired_state_
     fill_softap_ssid(view->ssid, sizeof(view->ssid));
 }
 
-esp_err_t wifi_desired_commit(const wifi_desired_patch_t *patch,
-                              wifi_desired_state_t *out_state,
-                              wifi_apply_plan_t *out_plan)
+static void decide_verdict(wifi_desired_verdict_t *verdict,
+                           wifi_apply_kind_t kind,
+                           const wifi_desired_scene_t *scene)
 {
-    if (!out_state || !out_plan) return ESP_ERR_INVALID_ARG;
+    verdict->kind = kind;
+    if (kind == WIFI_PLAN_UNCHANGED) {
+        verdict->action = WIFI_VERDICT_IDLE;
+        return;
+    }
+    if (!scene->stack_up) {
+        verdict->action = WIFI_VERDICT_FAIL;
+        return;
+    }
+    if ((kind == WIFI_PLAN_SOFTAP_DEFER || kind == WIFI_PLAN_RF_OFF_DEFER) &&
+        scene->softap_started) {
+        verdict->action = WIFI_VERDICT_APPLY_DEFER;
+        return;
+    }
+    verdict->action = WIFI_VERDICT_APPLY_NOW;
+}
+
+esp_err_t wifi_desired_commit(const wifi_desired_patch_t *patch,
+                              const wifi_desired_scene_t *scene,
+                              wifi_desired_state_t *out_state,
+                              wifi_desired_view_t *out_view,
+                              wifi_desired_verdict_t *out_verdict)
+{
+    if (!scene || !out_state || !out_view || !out_verdict)
+        return ESP_ERR_INVALID_ARG;
 
     wifi_desired_state_t before;
     load_state(&before);
     wifi_desired_state_t after = before;
     merge_patch(&after, patch);
-    out_plan->kind = plan_kind(&before, &after, patch);
+    wifi_apply_kind_t kind = plan_kind(&before, &after, patch);
+    decide_verdict(out_verdict, kind, scene);
+
+    if (out_verdict->action == WIFI_VERDICT_FAIL) {
+        *out_state = before;
+        view_from_state(out_view, &before);
+        return ESP_FAIL;
+    }
 
     if (!state_same(&before, &after)) {
         esp_err_t err = persist_state(&after);
@@ -266,6 +294,7 @@ esp_err_t wifi_desired_commit(const wifi_desired_patch_t *patch,
     }
 
     *out_state = after;
+    view_from_state(out_view, &after);
     return ESP_OK;
 }
 
@@ -291,10 +320,13 @@ esp_err_t wifi_desired_replace_store(const void *bytes, size_t len)
 #ifndef WIFI_DESIRED_HOST_TEST
 esp_err_t wifi_desired_set(const wifi_desired_patch_t *patch)
 {
+    wifi_desired_scene_t scene;
     wifi_desired_state_t state;
-    wifi_apply_plan_t plan;
-    esp_err_t err = wifi_desired_commit(patch, &state, &plan);
+    wifi_desired_view_t view;
+    wifi_desired_verdict_t verdict;
+    wifi_desired_capture_scene(&scene);
+    esp_err_t err = wifi_desired_commit(patch, &scene, &state, &view, &verdict);
     if (err != ESP_OK) return err;
-    return wifi_desired_execute(&state, &plan);
+    return wifi_desired_execute(&state, &verdict);
 }
 #endif

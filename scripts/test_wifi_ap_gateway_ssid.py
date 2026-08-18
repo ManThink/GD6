@@ -51,28 +51,21 @@ class WifiApGatewaySsidTest(unittest.TestCase):
         generator = function_body(self.wifi, "generate_ap_ssid")
         self.assertIn("load_ap_ssid_from_gateway_id", generator)
         self.assertIn("WIFI_AP_DEFAULT_SSID", generator)
-        settings = function_body(self.wifi, "load_ap_settings_from_file")
-        self.assertNotIn('json_object_get_string(ap, "ssid")', settings)
+        desired = (ROOT / "src/wifi_desired.c").read_text(encoding="utf-8")
+        loader = function_body(desired, "load_state")
+        self.assertNotIn('json_object_get_string(ap, "ssid")', loader)
 
     def test_保存与重新应用均不接受可变SSID(self) -> None:
-        declaration = re.search(
-            r"wifi_ap_config_save\s*\((.*?)\);", self.header, re.DOTALL
-        )
-        self.assertIsNotNone(declaration)
-        self.assertNotIn("ssid", declaration.group(1))
-        save = function_body(self.wifi, "wifi_ap_config_save")
-        reapply = function_body(self.wifi, "ap_reapply_task")
-        self.assertIn('json_object_remove(ap, "ssid")', save)
-        self.assertNotIn('json_object_set_string(ap, "ssid"', save)
-        self.assertIn("generate_ap_ssid", reapply)
+        desired = (ROOT / "src/wifi_desired.c").read_text(encoding="utf-8")
+        persist = function_body(desired, "persist_state")
+        self.assertNotIn('json_object_set_string(ap, "ssid"', persist)
+        apply = function_body(self.wifi, "apply_from_state")
+        self.assertIn("generate_ap_ssid", apply)
 
     def test_RPC忽略旧客户端顶层SSID(self) -> None:
         setter = function_body(self.rpc, "cr_wifi_set")
         self.assertNotIn('json_object_get_string(j, "ssid")', setter)
-        self.assertIn(
-            "wifi_ap_config_save(password, channel, max_conn)",
-            setter,
-        )
+        self.assertIn("wifi_desired_set", setter)
 
     def test_出厂配置不再包含AP的SSID字段(self) -> None:
         self.assertNotIn("ssid", self.default_config["wifi_ap"])
@@ -88,9 +81,18 @@ class WifiApGatewaySsidTest(unittest.TestCase):
         self.assertIn("generate_ap_ssid", apply)
         self.assertIn("esp_netif_set_hostname", apply)
         init = function_body(self.wifi, "wifi_ap_init")
-        start = init.index("esp_wifi_start()")
-        self.assertLess(init.index("wifi_ap_apply_hostname(s_ap_netif)"), start)
-        self.assertLess(init.index("wifi_ap_apply_hostname(s_sta_netif)"), start)
+        radio = function_body(self.wifi, "apply_from_state")
+        self.assertIn("esp_wifi_start", radio)
+        self.assertIn("wifi_ap_apply_hostname(s_ap_netif)", init)
+        self.assertIn("wifi_ap_apply_hostname(s_sta_netif)", init)
+        self.assertLess(
+            init.index("wifi_ap_apply_hostname(s_ap_netif)"),
+            init.index("s_initialized = true"),
+        )
+        self.assertLess(
+            init.index("wifi_ap_apply_hostname(s_sta_netif)"),
+            init.index("s_initialized = true"),
+        )
 
     def test_以太网与4G在DHCP前套用AP_SSID作hostname(self) -> None:
         eth = (ROOT / "src/ethernet_w5500.c").read_text(encoding="utf-8")

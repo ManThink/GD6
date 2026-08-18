@@ -18,6 +18,7 @@
 #include "lwip/ip_addr.h"
 
 #include "parson.h"
+#include "wifi_desired_priv.h"
 
 static const char *TAG = "wifi_ap";
 
@@ -32,12 +33,10 @@ static volatile bool       s_sta_connected  = false;
 static volatile bool       s_sta_enabled    = false;
 static volatile bool       s_wifi_enabled   = true;
 static SemaphoreHandle_t   s_apply_mtx      = NULL;
+static volatile bool       s_exec_pending   = false;
 
 /* ---- Defaults (used when SPIFFS config is unavailable) ---- */
 #define WIFI_AP_DEFAULT_SSID         "LGW-Config"
-#define WIFI_AP_DEFAULT_PASSWORD     "lgw12345678"
-#define WIFI_AP_DEFAULT_CHANNEL      1
-#define WIFI_AP_DEFAULT_MAX_CONN     4
 #define WIFI_AP_GATEWAY_ID_LEN       16
 #define WIFI_AP_SSID_PREFIX          "GD6-"
 #define WIFI_AP_GENERATED_SSID_LEN   20
@@ -149,48 +148,6 @@ static void generate_ap_ssid(char *ssid, size_t ssid_len)
     ESP_LOGE(TAG, "gateway_ID missing or invalid; using fallback AP SSID");
 }
 
-/* ---- load AP settings from /spiffs/wifi_ap.json ---- */
-static bool load_ap_settings_from_file(char *password, size_t pw_len,
-                                       uint8_t *channel, uint8_t *max_conn)
-{
-    JSON_Value *root = json_parse_file("/spiffs/wifi_ap.json");
-    if (!root) return false;
-
-    JSON_Object *obj = json_value_get_object(root);
-    if (!obj) { json_value_free(root); return false; }
-
-    JSON_Object *ap = json_object_get_object(obj, "wifi_ap");
-    if (!ap) { json_value_free(root); return false; }
-
-    const char *s = json_object_get_string(ap, "password");
-    if (s && password && pw_len) strncpy(password, s, pw_len - 1);
-
-    double d = json_object_get_number(ap, "channel");
-    if (channel) *channel = (d > 0 && d <= 13) ? (uint8_t)d : WIFI_AP_DEFAULT_CHANNEL;
-
-    d = json_object_get_number(ap, "max_connections");
-    if (max_conn) *max_conn = (d > 0 && d <= 10) ? (uint8_t)d : WIFI_AP_DEFAULT_MAX_CONN;
-
-    json_value_free(root);
-    return true;
-}
-
-/* 读取顶层 wifi_enabled；字段缺失或文件不存在时默认 true（向后兼容）。 */
-static bool load_wifi_enabled(void)
-{
-    JSON_Value *root = json_parse_file("/spiffs/wifi_ap.json");
-    if (!root) return true;
-    JSON_Object *obj = json_value_get_object(root);
-    bool en = true;
-    if (obj) {
-        JSON_Value *v = json_object_get_value(obj, "wifi_enabled");
-        if (v && json_value_get_type(v) == JSONBoolean)
-            en = (json_object_get_boolean(obj, "wifi_enabled") == 1);
-    }
-    json_value_free(root);
-    return en;
-}
-
 static void apply_lock(void)
 {
     if (!s_apply_mtx) {
@@ -208,27 +165,6 @@ static void apply_unlock(void)
     }
 }
 
-/* 从 wifi_ap.json 装入 STA 凭据并写入驱动，不发起连接。
- * 必须在 esp_wifi_start() 之前调用，以便 WIFI_EVENT_STA_START 能立刻连接。 */
-static void sta_prepare_from_storage(void)
-{
-    char sta_ssid[33] = {0};
-    char sta_pw[65] = {0};
-    bool sta_en = false;
-    wifi_sta_config_load(sta_ssid, sizeof(sta_ssid), sta_pw, sizeof(sta_pw), &sta_en);
-    s_sta_enabled = (sta_en && sta_ssid[0]);
-    if (!s_sta_enabled) {
-        return;
-    }
-    wifi_config_t sta_cfg = {0};
-    strncpy((char *)sta_cfg.sta.ssid, sta_ssid, sizeof(sta_cfg.sta.ssid) - 1);
-    strncpy((char *)sta_cfg.sta.password, sta_pw, sizeof(sta_cfg.sta.password) - 1);
-    esp_err_t err = esp_wifi_set_config(WIFI_IF_STA, &sta_cfg);
-    if (err != ESP_OK) {
-        ESP_LOGE(TAG, "STA set_config: %s", esp_err_to_name(err));
-    }
-}
-
 static void sta_connect_if_enabled(void)
 {
     if (!s_sta_enabled || !s_wifi_enabled) {
@@ -240,6 +176,120 @@ static void sta_connect_if_enabled(void)
         return;
     }
     ESP_LOGI(TAG, "WiFi STA connecting");
+}
+
+static void apply_from_state(const wifi_desired_state_t *st, wifi_apply_kind_t kind)
+{
+    char ssid[33] = {0};
+    generate_ap_ssid(ssid, sizeof(ssid));
+
+    if (kind == WIFI_PLAN_RF_OFF_DEFER) {
+        s_wifi_enabled = false;
+        s_sta_enabled = false;
+        if (s_initialized) {
+            esp_wifi_stop();
+            s_sta_connected = false;
+        }
+        return;
+    }
+
+    if (kind == WIFI_PLAN_STA_NOW) {
+        s_sta_connected = false;
+        s_sta_enabled = false;
+        if (s_initialized) {
+            esp_wifi_disconnect();
+        }
+        if (st->sta_enabled && st->sta_ssid[0]) {
+            wifi_config_t sta_cfg = {0};
+            if (s_initialized) {
+                (void)esp_wifi_get_config(WIFI_IF_STA, &sta_cfg);
+            }
+            strncpy((char *)sta_cfg.sta.ssid, st->sta_ssid, sizeof(sta_cfg.sta.ssid) - 1);
+            if (st->sta_password[0]) {
+                strncpy((char *)sta_cfg.sta.password, st->sta_password,
+                        sizeof(sta_cfg.sta.password) - 1);
+            }
+            if (s_initialized) {
+                esp_err_t err = esp_wifi_set_config(WIFI_IF_STA, &sta_cfg);
+                if (err != ESP_OK) {
+                    ESP_LOGE(TAG, "STA set_config: %s", esp_err_to_name(err));
+                    return;
+                }
+            }
+            s_sta_enabled = true;
+            if (!s_wifi_enabled || !s_initialized) {
+                ESP_LOGW(TAG, "STA 期望态已写入；射频未开");
+                return;
+            }
+            esp_err_t err = esp_wifi_start();
+            if (err != ESP_OK) {
+                ESP_LOGE(TAG, "STA start: %s", esp_err_to_name(err));
+                return;
+            }
+            err = esp_wifi_connect();
+            if (err != ESP_OK) {
+                ESP_LOGE(TAG, "STA connect: %s", esp_err_to_name(err));
+                return;
+            }
+            ESP_LOGI(TAG, "STA apply SSID=%s", st->sta_ssid);
+        } else {
+            ESP_LOGI(TAG, "STA disabled");
+        }
+        return;
+    }
+
+    /* RF_ON_NOW / SOFTAP_DEFER：按完整期望态装 Soft-AP 与 STA */
+    if (kind == WIFI_PLAN_SOFTAP_DEFER && s_initialized && s_wifi_enabled) {
+        s_sta_enabled = false;
+        esp_wifi_stop();
+        s_sta_connected = false;
+    }
+
+    wifi_config_t ap_cfg = {0};
+    strncpy((char *)ap_cfg.ap.ssid, ssid, sizeof(ap_cfg.ap.ssid) - 1);
+    strncpy((char *)ap_cfg.ap.password, st->password, sizeof(ap_cfg.ap.password) - 1);
+    ap_cfg.ap.channel = st->channel;
+    ap_cfg.ap.max_connection = st->max_connections;
+    ap_cfg.ap.authmode = (st->password[0] == '\0') ? WIFI_AUTH_OPEN : WIFI_AUTH_WPA2_PSK;
+    ap_cfg.ap.ssid_hidden = 0;
+    if (s_initialized) {
+        esp_err_t err = esp_wifi_set_config(WIFI_IF_AP, &ap_cfg);
+        if (err != ESP_OK) {
+            ESP_LOGE(TAG, "AP set_config: %s", esp_err_to_name(err));
+        }
+    }
+
+    if (st->sta_enabled && st->sta_ssid[0]) {
+        wifi_config_t sta_cfg = {0};
+        if (s_initialized) {
+            (void)esp_wifi_get_config(WIFI_IF_STA, &sta_cfg);
+        }
+        strncpy((char *)sta_cfg.sta.ssid, st->sta_ssid, sizeof(sta_cfg.sta.ssid) - 1);
+        if (st->sta_password[0]) {
+            strncpy((char *)sta_cfg.sta.password, st->sta_password,
+                    sizeof(sta_cfg.sta.password) - 1);
+        }
+        if (s_initialized) {
+            esp_err_t err = esp_wifi_set_config(WIFI_IF_STA, &sta_cfg);
+            if (err != ESP_OK) {
+                ESP_LOGE(TAG, "STA set_config: %s", esp_err_to_name(err));
+            }
+        }
+        s_sta_enabled = true;
+    } else {
+        s_sta_enabled = false;
+    }
+
+    s_wifi_enabled = st->rf_enabled;
+    if (st->rf_enabled && s_initialized) {
+        esp_err_t err = esp_wifi_start();
+        if (err != ESP_OK) {
+            ESP_LOGE(TAG, "wifi start: %s", esp_err_to_name(err));
+            s_wifi_enabled = false;
+            return;
+        }
+        sta_connect_if_enabled();
+    }
 }
 
 /* ---- public API ---- */
@@ -262,15 +312,9 @@ esp_err_t wifi_ap_init(void)
         }
     }
 
-    /* 1. Load config (SPIFFS may not be mounted yet — use defaults) */
-    char ssid[33]     = {0};
-    char password[65] = WIFI_AP_DEFAULT_PASSWORD;
-    uint8_t channel   = WIFI_AP_DEFAULT_CHANNEL;
-    uint8_t max_conn  = WIFI_AP_DEFAULT_MAX_CONN;
-    generate_ap_ssid(ssid, sizeof(ssid));
-    load_ap_settings_from_file(password, sizeof(password), &channel, &max_conn);
+    /* 协议栈拉起：不读期望态、不 start 电台。实现已存期望态由 wifi_desired_boot 完成。 */
 
-    /* 2. Create AP + STA netifs */
+    /* 1. Create AP + STA netifs */
     s_ap_netif = esp_netif_create_default_wifi_ap();
     if (!s_ap_netif) {
         ESP_LOGE(TAG, "esp_netif_create_default_wifi_ap failed");
@@ -316,43 +360,15 @@ esp_err_t wifi_ap_init(void)
         goto fail;
     }
 
-    /* 6. Set mode + config */
+    /* 6. Set APSTA mode; 射频 start 与 Soft-AP/STA 配置由期望态执行完成。 */
     err = esp_wifi_set_mode(WIFI_MODE_APSTA);
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "esp_wifi_set_mode: %s", esp_err_to_name(err));
         goto fail;
     }
 
-    wifi_config_t ap_cfg = {0};
-    strncpy((char *)ap_cfg.ap.ssid, ssid, sizeof(ap_cfg.ap.ssid) - 1);
-    strncpy((char *)ap_cfg.ap.password, password, sizeof(ap_cfg.ap.password) - 1);
-    ap_cfg.ap.channel         = channel;
-    ap_cfg.ap.max_connection  = max_conn;
-    ap_cfg.ap.authmode        = (password[0] == '\0') ? WIFI_AUTH_OPEN : WIFI_AUTH_WPA2_PSK;
-    ap_cfg.ap.ssid_hidden     = 0;
-
-    err = esp_wifi_set_config(WIFI_IF_AP, &ap_cfg);
-    if (err != ESP_OK) {
-        ESP_LOGE(TAG, "esp_wifi_set_config: %s", esp_err_to_name(err));
-        goto fail;
-    }
-
-    /* 7. Start — only when wifi_enabled; otherwise keep stack ready but radio off */
-    s_wifi_enabled = load_wifi_enabled();
-    sta_prepare_from_storage();
-    if (s_wifi_enabled) {
-        err = esp_wifi_start();
-        if (err != ESP_OK) {
-            ESP_LOGE(TAG, "esp_wifi_start: %s", esp_err_to_name(err));
-            goto fail;
-        }
-        sta_connect_if_enabled();
-    } else {
-        ESP_LOGW(TAG, "WiFi disabled by config (wifi_enabled=false); radio not started");
-    }
-
     s_initialized = true;
-    ESP_LOGI(TAG, "WiFi AP initializing: SSID=%s channel=%d max_conn=%d", ssid, channel, max_conn);
+    ESP_LOGI(TAG, "WiFi stack ready (radio not started)");
     return ESP_OK;
 
 fail:
@@ -429,180 +445,9 @@ esp_err_t wifi_ap_apply_hostname(esp_netif_t *netif)
     return ESP_OK;
 }
 
-esp_err_t wifi_ap_config_load(char *ssid, size_t ssid_len,
-                              char *password, size_t pw_len,
-                              uint8_t *channel, uint8_t *max_conn)
-{
-    if (ssid && ssid_len) generate_ap_ssid(ssid, ssid_len);
-    if (password && pw_len) password[0] = '\0';
-    if (channel) *channel = WIFI_AP_DEFAULT_CHANNEL;
-    if (max_conn) *max_conn = WIFI_AP_DEFAULT_MAX_CONN;
-
-    if (!load_ap_settings_from_file(password, pw_len, channel, max_conn)) {
-        ESP_LOGW(TAG, "config file missing, using defaults");
-    }
-    return ESP_OK;
-}
-
-/* Parameters carried into the deferred reapply task. */
-typedef struct {
-    char    password[65];
-    uint8_t channel;
-    uint8_t max_conn;
-} ap_reapply_args_t;
-
-static void ap_reapply_task(void *arg)
-{
-    ap_reapply_args_t *a = (ap_reapply_args_t *)arg;
-    /* Give the caller (HTTP handler) time to flush its response over the
-     * current AP association before we tear it down. */
-    vTaskDelay(pdMS_TO_TICKS(500));
-
-    apply_lock();
-    esp_wifi_stop();
-
-    char ssid[33] = {0};
-    generate_ap_ssid(ssid, sizeof(ssid));
-
-    wifi_config_t ap_cfg = {0};
-    strncpy((char *)ap_cfg.ap.ssid,     ssid,        sizeof(ap_cfg.ap.ssid)     - 1);
-    strncpy((char *)ap_cfg.ap.password, a->password, sizeof(ap_cfg.ap.password) - 1);
-    ap_cfg.ap.channel        = a->channel;
-    ap_cfg.ap.max_connection = a->max_conn;
-    ap_cfg.ap.authmode       = (a->password[0] == '\0') ? WIFI_AUTH_OPEN : WIFI_AUTH_WPA2_PSK;
-    ap_cfg.ap.ssid_hidden    = 0;
-
-    esp_err_t err = esp_wifi_set_config(WIFI_IF_AP, &ap_cfg);
-    if (err != ESP_OK) {
-        ESP_LOGE(TAG, "deferred esp_wifi_set_config: %s", esp_err_to_name(err));
-        goto done;
-    }
-    if (!s_wifi_enabled) {
-        ESP_LOGW(TAG, "ap_reapply: WiFi disabled, config saved but radio left off");
-        goto done;
-    }
-    /* start 前装入 STA，避免 AP 停电台后丢失上行；STA_START 也会再连一次。 */
-    sta_prepare_from_storage();
-    err = esp_wifi_start();
-    if (err != ESP_OK) {
-        ESP_LOGE(TAG, "deferred esp_wifi_start: %s", esp_err_to_name(err));
-        goto done;
-    }
-    sta_connect_if_enabled();
-    ESP_LOGI(TAG, "WiFi AP config applied: SSID=%s channel=%d", ssid, a->channel);
-
-done:
-    apply_unlock();
-    free(a);
-    vTaskDelete(NULL);
-}
-
-esp_err_t wifi_ap_config_save(const char *password,
-                              uint8_t channel, uint8_t max_conn)
-{
-    char old_pw[65] = {0};
-    uint8_t old_ch = WIFI_AP_DEFAULT_CHANNEL;
-    uint8_t old_max = WIFI_AP_DEFAULT_MAX_CONN;
-    bool had_old = load_ap_settings_from_file(old_pw, sizeof(old_pw), &old_ch, &old_max);
-    bool pw_changed = (password && password[0] && strcmp(old_pw, password) != 0);
-    bool ap_radio_changed = !had_old || old_ch != channel || old_max != max_conn || pw_changed;
-
-    /* Read existing file so we PRESERVE the wifi_sta section (and any other
-     * siblings) instead of clobbering them with a fresh object. */
-    JSON_Value *root = json_parse_file("/spiffs/wifi_ap.json");
-    if (!root) root = json_value_init_object();
-    if (!root) return ESP_ERR_NO_MEM;
-
-    JSON_Object *obj = json_value_get_object(root);
-    if (!obj) { json_value_free(root); return ESP_FAIL; }
-
-    JSON_Object *ap = json_object_get_object(obj, "wifi_ap");
-    if (!ap) {
-        json_object_set_value(obj, "wifi_ap", json_value_init_object());
-        ap = json_object_get_object(obj, "wifi_ap");
-    }
-
-    json_object_remove(ap, "ssid");
-    if (password && password[0]) json_object_set_string(ap, "password", password);
-    json_object_set_number(ap, "channel", channel);
-    json_object_set_number(ap, "max_connections", max_conn);
-
-    JSON_Status s = json_serialize_to_file(root, "/spiffs/wifi_ap.json");
-    json_value_free(root);
-    if (s != JSONSuccess) {
-        ESP_LOGE(TAG, "failed to write wifi_ap.json");
-        return ESP_FAIL;
-    }
-
-    if (!ap_radio_changed) {
-        ESP_LOGI(TAG, "AP config unchanged, skip radio reapply");
-        return ESP_OK;
-    }
-
-    /* Defer the AP stop/start so the calling HTTP handler can flush its
-     * response back to the browser before the association is killed. */
-    ap_reapply_args_t *args = calloc(1, sizeof(*args));
-    if (!args) return ESP_ERR_NO_MEM;
-    if (password) strncpy(args->password, password, sizeof(args->password) - 1);
-    args->channel  = channel;
-    args->max_conn = max_conn;
-
-    if (xTaskCreatePinnedToCore(ap_reapply_task, "ap_reapply", 4096, args, 4, NULL, tskNO_AFFINITY) != pdPASS) {
-        free(args);
-        ESP_LOGE(TAG, "failed to spawn ap_reapply task");
-        return ESP_FAIL;
-    }
-    return ESP_OK;
-}
-
 bool wifi_is_enabled(void)
 {
     return s_wifi_enabled;
-}
-
-esp_err_t wifi_set_enabled(bool en, bool persist)
-{
-    /* 1. Persist first (read-modify-write to preserve other sections). */
-    if (persist) {
-        JSON_Value *root = json_parse_file("/spiffs/wifi_ap.json");
-        if (!root) root = json_value_init_object();
-        if (root) {
-            JSON_Object *obj = json_value_get_object(root);
-            if (obj) {
-                json_object_set_boolean(obj, "wifi_enabled", en ? 1 : 0);
-                if (json_serialize_to_file(root, "/spiffs/wifi_ap.json") != JSONSuccess)
-                    ESP_LOGE(TAG, "failed to persist wifi_enabled");
-            }
-            json_value_free(root);
-        }
-    }
-
-    /* 2. No-op if already in the target radio state. */
-    if (en == s_wifi_enabled) return ESP_OK;
-
-    /* 3. If the stack isn't up yet, just record intent (init will honor it). */
-    if (!s_initialized) { s_wifi_enabled = en; return ESP_OK; }
-
-    if (en) {
-        s_wifi_enabled = true;   /* set before start so disconnect cb won't bail early */
-        sta_prepare_from_storage();
-        esp_err_t err = esp_wifi_start();
-        if (err != ESP_OK) {
-            s_wifi_enabled = false;   /* rollback on failure */
-            ESP_LOGE(TAG, "wifi_set_enabled start: %s", esp_err_to_name(err));
-            return err;
-        }
-        sta_connect_if_enabled();
-        ESP_LOGI(TAG, "WiFi enabled (radio started)");
-    } else {
-        /* Clear flags BEFORE stop so the disconnect callback won't reconnect. */
-        s_wifi_enabled = false;
-        s_sta_enabled  = false;
-        esp_wifi_stop();
-        s_sta_connected = false;
-        ESP_LOGI(TAG, "WiFi disabled (radio stopped)");
-    }
-    return ESP_OK;
 }
 
 /* ==================== STA (station) uplink ==================== */
@@ -636,165 +481,6 @@ bool wifi_sta_get_info(char *ssid, size_t ssid_len, char *ip, size_t ip_len, int
         }
     }
     return true;
-}
-
-esp_err_t wifi_sta_config_load(char *ssid, size_t ssid_len,
-                               char *password, size_t pw_len, bool *enabled)
-{
-    if (ssid && ssid_len)         ssid[0]     = '\0';
-    if (password && pw_len)       password[0] = '\0';
-    if (enabled)                  *enabled    = false;
-
-    JSON_Value *root = json_parse_file("/spiffs/wifi_ap.json");
-    if (!root) return ESP_OK;   /* no file -> defaults */
-
-    JSON_Object *obj = json_value_get_object(root);
-    JSON_Object *sta = obj ? json_object_get_object(obj, "wifi_sta") : NULL;
-    if (sta) {
-        const char *s = json_object_get_string(sta, "ssid");
-        if (s && ssid && ssid_len) strncpy(ssid, s, ssid_len - 1);
-
-        s = json_object_get_string(sta, "password");
-        if (s && password && pw_len) strncpy(password, s, pw_len - 1);
-
-        if (enabled) *enabled = json_object_get_boolean(sta, "enabled") == 1;
-    }
-
-    json_value_free(root);
-    return ESP_OK;
-}
-
-/* Parameters carried into the deferred STA reapply task. */
-typedef struct {
-    char ssid[33];
-    char password[65];
-    bool enabled;
-} sta_reapply_args_t;
-
-static void sta_reapply_task(void *arg)
-{
-    sta_reapply_args_t *a = (sta_reapply_args_t *)arg;
-    /* Let the HTTP handler flush its response before we tear the link down. */
-    vTaskDelay(pdMS_TO_TICKS(500));
-
-    apply_lock();
-
-    /* 以刚写入的 wifi_ap.json 为准：控制台只启用 STA、不改 ssid/密码时，
-     * 请求里 password（有时连 ssid）为空，不能用空字段覆盖已存凭据。 */
-    char ssid[33] = {0};
-    char password[65] = {0};
-    bool enabled = false;
-    wifi_sta_config_load(ssid, sizeof(ssid), password, sizeof(password), &enabled);
-    if (!ssid[0] && a->ssid[0]) {
-        strncpy(ssid, a->ssid, sizeof(ssid) - 1);
-    }
-    if (!password[0] && a->password[0]) {
-        strncpy(password, a->password, sizeof(password) - 1);
-    }
-    if (a->enabled) {
-        enabled = true;
-    }
-
-    s_sta_connected = false;
-    /* 先禁止自动重连，避免 disconnect 回调抢先 connect 导致 set_config 失败。 */
-    s_sta_enabled = false;
-    esp_wifi_disconnect();
-
-    if (enabled && ssid[0]) {
-        wifi_config_t sta_cfg = {0};
-        (void)esp_wifi_get_config(WIFI_IF_STA, &sta_cfg);
-        strncpy((char *)sta_cfg.sta.ssid, ssid, sizeof(sta_cfg.sta.ssid) - 1);
-        if (password[0]) {
-            strncpy((char *)sta_cfg.sta.password, password, sizeof(sta_cfg.sta.password) - 1);
-        }
-        esp_err_t err = esp_wifi_set_config(WIFI_IF_STA, &sta_cfg);
-        if (err != ESP_OK) {
-            ESP_LOGE(TAG, "deferred STA set_config: %s", esp_err_to_name(err));
-            goto done;
-        }
-        s_sta_enabled = true;
-        if (!s_wifi_enabled) {
-            ESP_LOGW(TAG, "STA config saved; WiFi radio off");
-            goto done;
-        }
-        err = esp_wifi_start();
-        if (err != ESP_OK) {
-            ESP_LOGE(TAG, "deferred STA start: %s", esp_err_to_name(err));
-            goto done;
-        }
-        err = esp_wifi_connect();
-        if (err != ESP_OK) {
-            ESP_LOGE(TAG, "deferred STA connect: %s", esp_err_to_name(err));
-            goto done;
-        }
-        ESP_LOGI(TAG, "WiFi STA config applied: SSID=%s", ssid);
-    } else {
-        ESP_LOGI(TAG, "WiFi STA disabled");
-    }
-
-done:
-    apply_unlock();
-    free(a);
-    vTaskDelete(NULL);
-}
-
-esp_err_t wifi_sta_config_save(const char *ssid, const char *password, bool enabled)
-{
-    /* Read existing file so we PRESERVE the wifi_ap section and, when the new
-     * password is empty, the previously stored STA password. */
-    JSON_Value *root = json_parse_file("/spiffs/wifi_ap.json");
-    if (!root) root = json_value_init_object();
-    if (!root) return ESP_ERR_NO_MEM;
-
-    JSON_Object *obj = json_value_get_object(root);
-    if (!obj) { json_value_free(root); return ESP_FAIL; }
-
-    JSON_Object *sta = json_object_get_object(obj, "wifi_sta");
-    if (!sta) {
-        json_object_set_value(obj, "wifi_sta", json_value_init_object());
-        sta = json_object_get_object(obj, "wifi_sta");
-    }
-
-    /* Stored password, used for the reconnect when the new arg is empty. */
-    char eff_pw[65] = {0};
-    const char *stored_pw = sta ? json_object_get_string(sta, "password") : NULL;
-    if (stored_pw) strncpy(eff_pw, stored_pw, sizeof(eff_pw) - 1);
-
-    json_object_set_boolean(sta, "enabled", enabled ? 1 : 0);
-    if (ssid && ssid[0]) json_object_set_string(sta, "ssid", ssid);
-    if (password && password[0]) {
-        json_object_set_string(sta, "password", password);
-        strncpy(eff_pw, password, sizeof(eff_pw) - 1);
-        eff_pw[sizeof(eff_pw) - 1] = '\0';
-    }
-
-    JSON_Status s = json_serialize_to_file(root, "/spiffs/wifi_ap.json");
-    json_value_free(root);
-    if (s != JSONSuccess) {
-        ESP_LOGE(TAG, "failed to write wifi_ap.json (sta)");
-        return ESP_FAIL;
-    }
-
-    /* 落盘后再回读，请求省略的 ssid/密码用文件里的已存值填充。 */
-    sta_reapply_args_t *args = calloc(1, sizeof(*args));
-    if (!args) return ESP_ERR_NO_MEM;
-    wifi_sta_config_load(args->ssid, sizeof(args->ssid),
-                         args->password, sizeof(args->password),
-                         NULL);
-    if (!args->ssid[0] && ssid && ssid[0]) {
-        strncpy(args->ssid, ssid, sizeof(args->ssid) - 1);
-    }
-    if (!args->password[0] && eff_pw[0]) {
-        strncpy(args->password, eff_pw, sizeof(args->password) - 1);
-    }
-    args->enabled = enabled;
-
-    if (xTaskCreatePinnedToCore(sta_reapply_task, "sta_reapply", 4096, args, 4, NULL, tskNO_AFFINITY) != pdPASS) {
-        free(args);
-        ESP_LOGE(TAG, "failed to spawn sta_reapply task");
-        return ESP_FAIL;
-    }
-    return ESP_OK;
 }
 
 esp_err_t wifi_scan(wifi_scan_entry_t *out, uint16_t *count, uint16_t max)
@@ -831,4 +517,66 @@ esp_err_t wifi_scan(wifi_scan_entry_t *out, uint16_t *count, uint16_t max)
     }
     free(recs);
     return e;
+}
+
+static void wifi_desired_exec_task(void *arg)
+{
+    wifi_apply_kind_t kind = *(wifi_apply_kind_t *)arg;
+    free(arg);
+    vTaskDelay(pdMS_TO_TICKS(500));
+    apply_lock();
+    s_exec_pending = false;
+    wifi_desired_state_t st;
+    wifi_desired_load(&st);
+    apply_from_state(&st, kind);
+    apply_unlock();
+    vTaskDelete(NULL);
+}
+
+esp_err_t wifi_desired_execute(const wifi_desired_state_t *state,
+                               const wifi_apply_plan_t *plan)
+{
+    if (!state || !plan) return ESP_ERR_INVALID_ARG;
+    if (plan->kind == WIFI_PLAN_UNCHANGED) return ESP_OK;
+    if (!s_initialized) return ESP_OK;
+
+    if (plan->kind == WIFI_PLAN_STA_NOW || plan->kind == WIFI_PLAN_RF_ON_NOW ||
+        (plan->kind == WIFI_PLAN_RF_OFF_DEFER && !wifi_ap_is_started())) {
+        apply_lock();
+        apply_from_state(state, plan->kind);
+        apply_unlock();
+        return ESP_OK;
+    }
+
+    if (s_exec_pending) return ESP_OK;
+    wifi_apply_kind_t *kind = malloc(sizeof(*kind));
+    if (!kind) return ESP_ERR_NO_MEM;
+    *kind = plan->kind;
+    s_exec_pending = true;
+    if (xTaskCreatePinnedToCore(wifi_desired_exec_task, "wifi_desired", 4096,
+                                kind, 4, NULL, tskNO_AFFINITY) != pdPASS) {
+        s_exec_pending = false;
+        free(kind);
+        ESP_LOGE(TAG, "failed to schedule apply");
+        return ESP_FAIL;
+    }
+    return ESP_OK;
+}
+
+esp_err_t wifi_desired_boot(void)
+{
+    esp_err_t err = wifi_ap_init();
+    if (err != ESP_OK) return err;
+
+    wifi_desired_state_t st;
+    wifi_desired_load(&st);
+    if (!st.rf_enabled) {
+        s_wifi_enabled = false;
+        ESP_LOGW(TAG, "WiFi disabled by 期望态; radio not started");
+        return ESP_OK;
+    }
+
+    /* 开机同步实现已存期望态，不推迟；空补丁提交不是开机入口。 */
+    wifi_apply_plan_t plan = { .kind = WIFI_PLAN_RF_ON_NOW };
+    return wifi_desired_execute(&st, &plan);
 }

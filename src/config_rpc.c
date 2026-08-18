@@ -33,6 +33,7 @@
 #include "ota_update.h"
 #include "sx1302_selftest.h"
 #include "uplink_driver.h"
+#include "wifi_desired.h"
 
 static const char *TAG = "config_rpc";
 static portMUX_TYPE s_pkt_fwd_restart_lock = portMUX_INITIALIZER_UNLOCKED;
@@ -553,49 +554,23 @@ static esp_err_t cr_eth_set(const char *body, char **resp, int *status)
 
 static esp_err_t cr_wifi_get(char **resp, int *status)
 {
-    char ssid[33] = {0};
-    uint8_t channel = 0, max_conn = 0;
-    wifi_ap_config_load(ssid, sizeof(ssid), NULL, 0, &channel, &max_conn);
+    wifi_desired_view_t v;
+    if (wifi_desired_get(&v) != ESP_OK)
+        return respond_err(resp, status, 500, "config parse failed");
 
     JSON_Value *res = json_value_init_object();
     JSON_Object *o = json_value_get_object(res);
-    json_object_set_boolean(o, "enabled", wifi_is_enabled());
-    json_object_set_string(o, "ssid", ssid);
-    json_object_set_number(o, "channel", (double)channel);
-    json_object_set_number(o, "max_connections", (double)max_conn);
+    json_object_set_boolean(o, "enabled", v.rf_enabled);
+    json_object_set_string(o, "ssid", v.ssid);
+    json_object_set_number(o, "channel", (double)v.channel);
+    json_object_set_number(o, "max_connections", (double)v.max_connections);
+    json_object_set_boolean(o, "password_set", v.password_set);
 
-    JSON_Value *cfg = json_parse_file("/spiffs/wifi_ap.json");
-    bool has_pw = false;
-    if (cfg) {
-        JSON_Object *co = json_value_get_object(cfg);
-        JSON_Object *ap = co ? json_object_get_object(co, "wifi_ap") : NULL;
-        if (ap) {
-            const char *pw = json_object_get_string(ap, "password");
-            has_pw = (pw && pw[0] != '\0');
-        }
-        json_value_free(cfg);
-    }
-    json_object_set_boolean(o, "password_set", has_pw);
-
-    /* nested sta (uplink) */
     JSON_Value *sta_v = json_value_init_object();
     JSON_Object *sta_o = json_value_get_object(sta_v);
-    char sta_ssid[33] = {0};
-    bool sta_en = false;
-    wifi_sta_config_load(sta_ssid, sizeof(sta_ssid), NULL, 0, &sta_en);
-    json_object_set_boolean(sta_o, "enabled", sta_en);
-    json_object_set_string(sta_o, "ssid", sta_ssid);
-    bool sta_pw_set = false;
-    {
-        JSON_Value *cfg2 = json_parse_file("/spiffs/wifi_ap.json");
-        if (cfg2) {
-            JSON_Object *co = json_value_get_object(cfg2);
-            JSON_Object *st = co ? json_object_get_object(co, "wifi_sta") : NULL;
-            if (st) { const char *pw = json_object_get_string(st, "password"); sta_pw_set = (pw && pw[0] != '\0'); }
-            json_value_free(cfg2);
-        }
-    }
-    json_object_set_boolean(sta_o, "password_set", sta_pw_set);
+    json_object_set_boolean(sta_o, "enabled", v.sta.enabled);
+    json_object_set_string(sta_o, "ssid", v.sta.ssid);
+    json_object_set_boolean(sta_o, "password_set", v.sta.password_set);
     json_object_set_value(o, "sta", sta_v);
 
     return respond(resp, status, 200, res);
@@ -607,15 +582,8 @@ static esp_err_t cr_wifi_set(const char *body, char **resp, int *status)
     if (!in) return respond_err(resp, status, 400, "Invalid JSON");
     JSON_Object *j = json_value_get_object(in);
 
-    char password[65] = "lgw12345678";
-    uint8_t channel = 1, max_conn = 4;
-    wifi_ap_config_load(NULL, 0, password, sizeof(password), &channel, &max_conn);
-
-    const char *s;
-    s = json_object_get_string(j, "password");
-    if (s && s[0]) strncpy(password, s, sizeof(password) - 1);
-    if (json_has(j, "channel"))         channel  = (uint8_t)json_object_get_number(j, "channel");
-    if (json_has(j, "max_connections")) max_conn = (uint8_t)json_object_get_number(j, "max_connections");
+    wifi_desired_patch_t p;
+    memset(&p, 0, sizeof(p));
 
     if (json_has(j, "enabled")) {
         JSON_Value *ev = json_object_get_value(j, "enabled");
@@ -627,39 +595,47 @@ static esp_err_t cr_wifi_set(const char *body, char **resp, int *status)
             json_object_set_string(ro, "error", "enabled must be boolean");
             return respond(resp, status, 400, r);
         }
-        bool want = (json_object_get_boolean(j, "enabled") == 1);
-        esp_err_t werr = wifi_set_enabled(want, /*persist=*/true);
-        if (werr != ESP_OK) {
-            json_value_free(in);
-            ESP_LOGE(TAG, "set wifi: wifi_set_enabled -> %s", esp_err_to_name(werr));
-            JSON_Value *r = json_value_init_object();
-            JSON_Object *ro = json_value_get_object(r);
-            json_object_set_boolean(ro, "applied", false);
-            json_object_set_string(ro, "error", "wifi toggle failed");
-            return respond(resp, status, 500, r);
-        }
+        p.has_rf_enabled = true;
+        p.rf_enabled = (json_object_get_boolean(j, "enabled") == 1);
     }
-
-    esp_err_t serr = wifi_ap_config_save(password, channel, max_conn);
+    if (json_has(j, "password")) {
+        p.has_password = true;
+        const char *s = json_object_get_string(j, "password");
+        if (s) strncpy(p.password, s, sizeof(p.password) - 1);
+    }
+    if (json_has(j, "channel")) {
+        p.has_channel = true;
+        p.channel = (uint8_t)json_object_get_number(j, "channel");
+    }
+    if (json_has(j, "max_connections")) {
+        p.has_max_connections = true;
+        p.max_connections = (uint8_t)json_object_get_number(j, "max_connections");
+    }
 
     JSON_Object *sta_in = json_object_get_object(j, "sta");
     if (sta_in) {
-        /* 省略 STA 启用则回读已存开关，不得默认 false。 */
-        bool sta_en = false;
+        p.has_sta = true;
         if (json_has(sta_in, "enabled")) {
-            sta_en = json_object_get_boolean(sta_in, "enabled") == 1;
-        } else {
-            wifi_sta_config_load(NULL, 0, NULL, 0, &sta_en);
+            p.sta.has_enabled = true;
+            p.sta.enabled = json_object_get_boolean(sta_in, "enabled") == 1;
         }
-        const char *sta_ssid = json_object_get_string(sta_in, "ssid");
-        const char *sta_pw   = json_object_get_string(sta_in, "password");
-        wifi_sta_config_save(sta_ssid ? sta_ssid : "", sta_pw ? sta_pw : "", sta_en);
+        if (json_has(sta_in, "ssid")) {
+            p.sta.has_ssid = true;
+            const char *sta_ssid = json_object_get_string(sta_in, "ssid");
+            if (sta_ssid) strncpy(p.sta.ssid, sta_ssid, sizeof(p.sta.ssid) - 1);
+        }
+        if (json_has(sta_in, "password")) {
+            p.sta.has_password = true;
+            const char *sta_pw = json_object_get_string(sta_in, "password");
+            if (sta_pw) strncpy(p.sta.password, sta_pw, sizeof(p.sta.password) - 1);
+        }
     }
 
     json_value_free(in);
 
+    esp_err_t serr = wifi_desired_set(&p);
     if (serr != ESP_OK) {
-        ESP_LOGE(TAG, "set wifi: wifi_ap_config_save -> %s", esp_err_to_name(serr));
+        ESP_LOGE(TAG, "set wifi: wifi_desired_set -> %s", esp_err_to_name(serr));
         JSON_Value *r = json_value_init_object();
         JSON_Object *ro = json_value_get_object(r);
         json_object_set_boolean(ro, "applied", false);
@@ -1381,10 +1357,12 @@ static esp_err_t cr_status_get(char **resp, int *status)
     if (!status_json_set_boolean(wifi_o, "started", ap_started)) goto json_failure;
     if (!status_json_set_string(wifi_o, "ip", "192.168.4.1")) goto json_failure;
     if (ap_started) {
-        char ssid[33] = {0}; uint8_t ch = 0;
-        wifi_ap_config_load(ssid, sizeof(ssid), NULL, 0, &ch, NULL);
-        if (!status_json_set_string(wifi_o, "ssid", ssid)) goto json_failure;
-        if (!status_json_set_number(wifi_o, "channel", ch)) goto json_failure;
+        wifi_desired_view_t wv;
+        memset(&wv, 0, sizeof(wv));
+        (void)wifi_desired_get(&wv);
+        if (!status_json_set_string(wifi_o, "ssid", wv.ssid[0] ? wv.ssid : "-"))
+            goto json_failure;
+        if (!status_json_set_number(wifi_o, "channel", wv.channel)) goto json_failure;
 
         wifi_sta_list_t sta_list = {0};
         esp_netif_t *ap_netif = wifi_ap_get_netif();

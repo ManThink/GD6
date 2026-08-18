@@ -1,0 +1,46 @@
+#pragma once
+
+#include "wifi_desired.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef struct {
+    bool rf_enabled;
+    char password[WIFI_DESIRED_PASSWORD_CAP];
+    uint8_t channel;
+    uint8_t max_connections;
+    bool sta_enabled;
+    char sta_ssid[WIFI_DESIRED_SSID_CAP];
+    char sta_password[WIFI_DESIRED_PASSWORD_CAP];
+} wifi_desired_state_t;
+
+typedef enum {
+    WIFI_PLAN_UNCHANGED = 0,
+    WIFI_PLAN_STA_NOW,
+    WIFI_PLAN_RF_ON_NOW,
+    WIFI_PLAN_SOFTAP_DEFER,
+    WIFI_PLAN_RF_OFF_DEFER,
+} wifi_apply_kind_t;
+
+typedef struct {
+    wifi_apply_kind_t kind;
+} wifi_apply_plan_t;
+
+void wifi_desired_set_store_path(const char *path);
+const char *wifi_desired_store_path(void);
+void wifi_desired_load(wifi_desired_state_t *out);
+
+esp_err_t wifi_desired_commit(const wifi_desired_patch_t *patch,
+                              wifi_desired_state_t *out_state,
+                              wifi_apply_plan_t *out_plan);
+
+#ifndef WIFI_DESIRED_HOST_TEST
+esp_err_t wifi_desired_execute(const wifi_desired_state_t *state,
+                               const wifi_apply_plan_t *plan);
+#endif
+
+#ifdef __cplusplus
+}
+#endif

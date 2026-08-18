@@ -17,6 +17,7 @@
 #include "pkt_fwd.h"
 #include "basicstation.h"
 #include "wifi_ap.h"
+#include "wifi_desired.h"
 #include "web_server.h"
 #include "cellular_4g.h"
 #include "net_route_mgr.h"
@@ -197,7 +198,7 @@ void app_main(void)
     }
 
     /* ---- Phase 2: WiFi AP (non-blocking, async) ---- */
-    if (wifi_ap_init() != ESP_OK) {
+    if (wifi_desired_boot() != ESP_OK) {
         ESP_LOGW(TAG, "WiFi AP init failed; web config unavailable over WiFi");
     }
     
@@ -228,7 +229,7 @@ void app_main(void)
     }
     /* Hand the netif pointers to the route manager (either may be NULL). */
     net_route_mgr_set_netifs(ethernet_w5500_get_netif(), cellular_4g_get_netif());
-    /* WiFi STA netif was created in phase 2 (wifi_ap_init); register it so the
+    /* WiFi STA netif was created in phase 2 (wifi_desired_boot); register it so the
      * route manager can route over it (priority ETH > WiFi STA > 4G). */
     net_route_mgr_set_sta_netif(wifi_sta_get_netif());
     ESP_LOGI(TAG, "WiFi STA netif registered with route manager");

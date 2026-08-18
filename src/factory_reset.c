@@ -19,7 +19,7 @@
 #include "parson.h"
 
 #include "status_led.h"
-#include "wifi_ap.h"
+#include "wifi_desired.h"
 
 static const char *TAG = "factory_reset";
 
@@ -154,6 +154,13 @@ static void restore_config_files(void)
     }
 
     for (size_t i = 0; i < sizeof(k_cfgs) / sizeof(k_cfgs[0]); i++) {
+        if (strcmp(k_cfgs[i].path, "/spiffs/wifi_ap.json") == 0) {
+            size_t n = (size_t)(k_cfgs[i].end - k_cfgs[i].start);
+            if (wifi_desired_replace_store(k_cfgs[i].start, n) != ESP_OK) {
+                ESP_LOGE(TAG, "replace Wi-Fi 期望态 failed");
+            }
+            continue;
+        }
         write_embedded_file(&k_cfgs[i]);
     }
 
@@ -195,11 +202,15 @@ static void open_wifi_ap(void)
 {
     ESP_LOGW(TAG, "button: enabling WiFi AP (held >= %d ms)", BTN_AP_MS);
     status_led_solid(true);                 /* 短暂常亮确认接管 */
-    esp_err_t err = wifi_set_enabled(true, /*persist=*/true);
+    wifi_desired_patch_t p;
+    memset(&p, 0, sizeof(p));
+    p.has_rf_enabled = true;
+    p.rf_enabled = true;
+    esp_err_t err = wifi_desired_set(&p);
     if (err == ESP_OK) {
         status_led_blink(2, 120, 120);      /* 快闪 2 次确认成功 */
     } else {
-        ESP_LOGE(TAG, "open_wifi_ap: wifi_set_enabled -> %s", esp_err_to_name(err));
+        ESP_LOGE(TAG, "open_wifi_ap: wifi_desired_set -> %s", esp_err_to_name(err));
         status_led_blink(5, 60, 60);        /* 快闪 5 次表示失败 */
     }
     status_led_heartbeat();                 /* 恢复心跳（不重启） */

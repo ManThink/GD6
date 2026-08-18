@@ -331,8 +331,8 @@ Remote Config MQTT 连接成功后立即向现有 `topic_resp` 发布一次综�
 - AP 空密码不清除旧密码；如需变更请发送非空新密码。
 - AP SSID 是只读派生值：正常情况下由 `global_conf.json` 的 GatewayID 生成 `GD6-{大写 GatewayID}`，仅 GatewayID 缺失或无效时回退为 `LGW-Config`；旧顶层 `ssid` 字段接受但忽略，不能改变 AP SSID。
 - AP SET 在写盘前只把密码静默截断为最多 64 bytes，不返回 `400`。这里是 byte 上限，不是 Unicode 字符数；超长 UTF-8 还可能在多字节字符中间截断，客户端必须在 UTF-8 编码后限制长度。
-- STA 保存函数可把更长原文写入文件，但 GET 和运行时异步重配分别使用 `char[33]`、`char[65]`，因此回读/实际使用仍最多为 32/64 bytes，可能与文件内容不一致。客户端应对 AP 和 STA 都采用 32/64-byte 安全上限。
-- `sta` 是字段级合并对象（见 `docs/adr/0001-wifi-sta-field-merge.md`）。请求包含 `sta` 时，只覆盖显式的 `enabled` 以及非空的 `ssid`/`password`。省略或空串的 `ssid`/`password` 保留已存 STA 凭据；省略 `enabled` 保留已存 STA 启用。约 500 ms 后的任务按合并结果重配：STA 启用为真且回读 SSID 非空则关联，否则不关联。
+- Soft-AP / STA 的 SSID 与密码在期望态提交时截断为最多 32 / 64 bytes（`WIFI_DESIRED_SSID_CAP` / `WIFI_DESIRED_PASSWORD_CAP` 含 NUL）。GET 与运行时使用同一上限。客户端应对 AP 和 STA 都采用 32/64-byte 安全上限。
+- `sta` 是字段级合并对象（见 `docs/adr/0001-wifi-sta-field-merge.md`）。请求包含 `sta` 时，只覆盖显式的 `enabled` 以及非空的 `ssid`/`password`。省略或空串的 `ssid`/`password` 保留已存 STA 凭据；省略 `enabled` 保留已存 STA 启用。合并后：STA 启用为真且回读 SSID 非空则立刻关联；否则不关联。仅当本次会拆掉当前 Soft-AP 关联（Soft-AP 参数变化且射频保持开，或关掉射频）时才推迟约 500 ms。
 - 禁用 STA 但保留凭据：发送 `sta.enabled=false`。关闭 Soft-AP 与 STA 共用的 Wi-Fi 射频：发送顶层 `enabled=false`。不提供「STA 启用为真但先不关联」，也不能用空串忘记凭据；清除凭据只能恢复出厂或写入新的非空 SSID。
 - 客户端可以只发送要改的字段。例如只打开 STA：`{"sta":{"enabled":true}}`（用已存凭据关联）；只换网且保持开关：`{"sta":{"ssid":"<ssid>","password":"<password>"}}`。有意沿用已存密码时可省略 `password`，但必须先确认设备已有正确密码。`ssid` 非空时仍不超过 32 bytes。
 
@@ -352,11 +352,9 @@ Remote Config MQTT 连接成功后立即向现有 `topic_resp` 发布一次综�
 
 #### 运行时副作用
 
-`enabled` 存在时立即调用 Wi-Fi 启停并持久化；AP/STA 参数随后写盘。AP 保存会调度约 500 ms 后停止并重启 Wi-Fi AP，STA 保存会调度约 500 ms 后断开并按新配置重连。
+`wifi.set` 一次写入整份 Wi-Fi 期望态（射频、Soft-AP 参数、STA 启用、STA 凭据）。只改 STA 或打开射频时尽快执行；仅当本次会拆掉当前 Soft-AP 关联时才推迟约 500 ms 再动电台。
 
-`code=200`、`applied=true` 的保证只覆盖 AP 主路径：Wi-Fi 启停（若请求包含 `enabled`）成功、AP 配置已写盘、AP 异步重配任务已成功创建。它仍不保证 AP 任务稍后实际应用成功。
-
-更重要的是，当前 `config_rpc` 调用 `wifi_sta_config_save()` 后忽略其返回值，因此 STA 文件写入失败、STA 重配参数内存分配失败或 STA 异步任务创建失败都可能仍返回 `200`。客户端必须在响应后执行 GET 回读持久化状态、检查设备运行日志，并以实际 STA 连接状态确认运行时应用结果；仅有 GET 新值也不能证明异步任务已经成功连接。
+`code=200`、`applied=true` 表示期望态已落盘，且执行已启动或已成功调度。它不表示 STA 已经关联。落盘失败或未能调度执行返回非 200。客户端仍须用后续 GET / 状态确认关联结果。
 
 ### 5.3 lora
 
@@ -763,7 +761,7 @@ MQTT 成功响应的 `data` 与对应 REST 响应正文由同一个 `config_rpc`
 | 操作 | 持久化/副作用 | 时序与注意事项 |
 | --- | --- | --- |
 | `ethernet.set` | 写 `/spiffs/eth_config.json`；可切换 W5500 供电 | 供电切换在响应生成前同步执行；失败返回 `500` |
-| `wifi.set` | 保存 AP/STA；可启停 Wi-Fi | 启停同步执行；配置参数不保证在响应时已完成重新关联 |
+| `wifi.set` | 一次写入整份 Wi-Fi 期望态；可启停射频、重配 Soft-AP / STA | 只改 STA 或打开射频尽快执行；仅当本次会拆掉当前 Soft-AP 关联时才推迟约 500 ms；`200` 表示已落盘且已调度，不等于已关联 |
 | `cellular.set` | 保存 4G 配置、更新路由优先级 | 启停或启用状态下 APN 变化会同步触发反初始化/初始化 |
 | `mqtt_bridge.set` | 保存并立即重配独立 MQTT bridge | enabled/UDP 端口变化时可异步调度 packet forwarder 热重启 |
 | `lora.set` | 写 `global_conf.json` | driver 不变时默认异步热重启；`restart=false` 可禁止 |
@@ -904,7 +902,8 @@ Publish-RemoteConfig @{ request_id = 'restart-system-001'; auth = $devicePasswor
 | `restart` 行为 | `src/config_rpc.c:239-263`、`src/config_rpc.h` |
 | 六个可写配置 domain 与三个只读状态 domain 的字段、校验、持久化和副作用 | `src/config_rpc.c:268-1500` |
 | domain 分发、missing/unknown domain | `src/config_rpc.c:1505-1548` |
-| Wi-Fi AP/STA 字符串缓冲和约 500 ms 异步重配 | `src/wifi_ap.c:326-416`、`src/wifi_ap.c:537-627` |
+| Wi-Fi 期望态提交、缓冲上限与 apply 计划 | `src/wifi_desired.c` 的 `wifi_desired_commit()`、`src/wifi_desired.h` 的容量宏 |
+| Soft-AP / 射频 / STA 执行（含推迟重启） | `src/wifi_ap.c` 的 `wifi_desired_execute()` |
 | MQTT bridge 固定字符串缓冲容量 | `src/mqtt_bridge_config.h:25-38`、`src/config_rpc.c:892-935` |
 | Station URI 256-byte GET 缓冲与 8192-byte SET 校验差异 | `src/config_rpc.c:966-1032` |
 | 当前 Gateway ID 与 LoRa 示例值 | `data/global_conf.json` |

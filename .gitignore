@@ -11,4 +11,28 @@ __pycache__/
 .embed_gen/
 .worktrees/
 dist/
+scripts/wifi_desired_host/*.exe
+
+# AI / agent 本地配置（不入库）
+AGENTS.md
+CLAUDE.md
+GEMINI.md
+.cursorrules
+.cursor/
+.claude/
+.codex/
+.grok/
+.continue/
+.aider*
+.windsurf/
+.opencode/
+.agents/
+.scratch/
+docs/agents/
+CONTEXT.md
+CONTEXT-MAP.md
+docs/adr/
+.mcp.json
+.github/copilot-instructions.md
+.github/instructions/
 

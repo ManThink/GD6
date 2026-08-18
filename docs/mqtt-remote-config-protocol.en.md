@@ -331,8 +331,8 @@ When `power_on` changes, the route manager is updated and W5500 power is switche
 - An empty AP password does not clear the old password; send a non-empty new password to change it.
 - The AP SSID is a read-only derived value. It is normally generated from the Gateway ID in `global_conf.json` as `GD6-{UPPERCASE_GATEWAY_ID}` and falls back to `LGW-Config` only when the Gateway ID is missing or invalid. The legacy top-level `ssid` field is accepted but ignored and cannot change the AP SSID.
 - Before writing to disk, AP SET silently truncates only the password to 64 bytes, without returning `400`. This is a byte limit, not a Unicode character count. An oversized UTF-8 value may be cut in the middle of a multibyte character, so clients must limit the encoded length.
-- The STA save function may write longer source text to the file, but GET and asynchronous runtime reconfiguration use `char[33]` and `char[65]` respectively. Readback and actual use are therefore still limited to 32/64 bytes and may differ from the file contents. Clients should apply safe 32/64-byte limits to both AP and STA values.
-- `sta` is a field-level merge object (see `docs/adr/0001-wifi-sta-field-merge.md`). When a request contains `sta`, only an explicit `enabled` and non-empty `ssid`/`password` values are overwritten. An omitted or empty `ssid`/`password` keeps the stored STA credentials; an omitted `enabled` keeps the stored STA-enabled flag. The task about 500 ms later reapplies the merged result: it associates if STA is enabled and the SSID read back is non-empty; otherwise it does not associate.
+- Soft-AP / STA SSID and password are truncated at 32 / 64 bytes on desired-state commit (`WIFI_DESIRED_SSID_CAP` / `WIFI_DESIRED_PASSWORD_CAP`, including NUL). GET and runtime use the same limits. Clients should apply safe 32/64-byte limits to both AP and STA values.
+- `sta` is a field-level merge object (see `docs/adr/0001-wifi-sta-field-merge.md`). When a request contains `sta`, only an explicit `enabled` and non-empty `ssid`/`password` values are overwritten. An omitted or empty `ssid`/`password` keeps the stored STA credentials; an omitted `enabled` keeps the stored STA-enabled flag. After the merge: if STA is enabled and the stored SSID is non-empty, association starts immediately; otherwise it does not associate. A defer of about 500 ms happens only when this change would tear down the current Soft-AP association (Soft-AP parameters change while the radio stays on, or the radio is turned off).
 - To disable STA while keeping credentials, send `sta.enabled=false`. To turn off the Wi-Fi radio shared by Soft-AP and STA, send the top-level `enabled=false`. There is no "STA enabled but do not associate" operator, and an empty string cannot forget credentials. Clearing credentials requires a factory reset or overwriting with a new non-empty SSID.
 - Clients may send only the fields they intend to change. For example, to turn STA on: `{"sta":{"enabled":true}}` (associate using stored credentials); to change the network without touching the enable flag: `{"sta":{"ssid":"<ssid>","password":"<password>"}}`. The password may be omitted to reuse the stored password, but only after confirming that the device already has the correct value. A non-empty `ssid` must still be at most 32 bytes.
 
@@ -352,11 +352,9 @@ When `power_on` changes, the route manager is updated and W5500 power is switche
 
 #### Runtime Side Effects
 
-When `enabled` is present, Wi-Fi is started or stopped immediately and the setting is persisted; AP/STA parameters are then written to disk. Saving AP configuration schedules a Wi-Fi AP stop and restart after about 500 ms. Saving STA configuration schedules a disconnect and reconnect with the new configuration after about 500 ms.
+`wifi.set` writes the whole Wi-Fi desired state once (radio, Soft-AP parameters, STA enable, STA credentials). STA-only changes and turning the radio on execute promptly. A defer of about 500 ms happens only when this change would tear down the current Soft-AP association.
 
-The guarantee provided by `code=200` and `applied=true` covers only the primary AP path: Wi-Fi start/stop succeeds when the request contains `enabled`, AP configuration is written to disk, and the asynchronous AP reconfiguration task is created successfully. It does not guarantee that the AP task will later apply the configuration successfully.
-
-More importantly, the current `config_rpc` ignores the return value of `wifi_sta_config_save()`. A failed STA file write, failed memory allocation for STA reconfiguration parameters, or failed STA asynchronous-task creation may therefore still return `200`. After the response, clients must use GET to read back persistent state, inspect device runtime logs, and confirm the actual STA connection state. A new value returned by GET alone does not prove that the asynchronous task connected successfully.
+`code=200` and `applied=true` mean the desired state is persisted and execution has started or been scheduled. They do not mean STA has associated. Persist or schedule failure returns a non-200 status. Clients must still confirm association with a later GET or status.
 
 ### 5.3 lora
 
@@ -763,7 +761,7 @@ The following conditions produce no protocol error response. Callers can diagnos
 | Operation | Persistence / Side Effects | Timing and Notes |
 | --- | --- | --- |
 | `ethernet.set` | Writes `/spiffs/eth_config.json`; may switch W5500 power | Power switching runs synchronously before response generation; failure returns `500` |
-| `wifi.set` | Saves AP/STA configuration; may start or stop Wi-Fi | Start/stop is synchronous; reassociation with configuration parameters is not guaranteed to be complete when the response is sent |
+| `wifi.set` | Writes the whole Wi-Fi desired state once; may start or stop the radio and reconfigure Soft-AP / STA | STA-only changes and turning the radio on execute promptly; a defer of about 500 ms happens only when this change would tear down the current Soft-AP association; `200` means persisted and scheduled, not that STA has associated |
 | `cellular.set` | Saves 4G configuration and updates routing priority | Start/stop or an APN change while enabled synchronously triggers deinitialization/initialization |
 | `mqtt_bridge.set` | Saves and immediately reconfigures the independent MQTT bridge | An enabled/UDP-port change may asynchronously schedule a packet-forwarder hot restart |
 | `lora.set` | Writes `global_conf.json` | When the driver is unchanged, an asynchronous hot restart is scheduled by default; `restart=false` disables it |
@@ -904,7 +902,8 @@ Publish-RemoteConfig @{ request_id = 'restart-system-001'; auth = $devicePasswor
 | `restart` behavior | `src/config_rpc.c:239-263` and `src/config_rpc.h` |
 | Fields, validation, persistence, and side effects for the six writable configuration domains and three read-only status domains | `src/config_rpc.c:268-1500` |
 | Domain dispatch and missing/unknown domain handling | `src/config_rpc.c:1505-1548` |
-| Wi-Fi AP/STA string buffers and approximately 500 ms asynchronous reconfiguration | `src/wifi_ap.c:326-416` and `src/wifi_ap.c:537-627` |
+| Wi-Fi desired-state commit, buffer limits, and apply plan | `wifi_desired_commit()` in `src/wifi_desired.c` and capacity macros in `src/wifi_desired.h` |
+| Soft-AP / radio / STA execution (including deferred restart) | `wifi_desired_execute()` in `src/wifi_ap.c` |
 | MQTT bridge fixed-string buffer capacities | `src/mqtt_bridge_config.h:25-38` and `src/config_rpc.c:892-935` |
 | Difference between Station's 256-byte GET URI buffer and 8192-byte SET validation | `src/config_rpc.c:966-1032` |
 | Current Gateway ID and LoRa example values | `data/global_conf.json` |

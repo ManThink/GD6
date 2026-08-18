@@ -63,7 +63,7 @@ class JsonPsramAllocatorTest(unittest.TestCase):
             "auth_init()",
             "sys_log_init()",
             "mount_spiffs()",
-            "wifi_ap_init()",
+            "wifi_desired_boot()",
             "ethernet_w5500_start_from_config()",
         ):
             self.assertLess(init_index, body.index(marker), marker)

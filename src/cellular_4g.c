@@ -19,6 +19,7 @@
 
 #include "parson.h"
 #include "net_route_mgr.h"
+#include "wifi_ap.h"
 
 static const char *TAG = "cell4g";
 
@@ -484,6 +485,7 @@ static esp_err_t bringup_modem(void)
     esp_netif_config_t netif_cfg = ESP_NETIF_DEFAULT_PPP();
     esp_netif_t *ppp_netif = esp_netif_new(&netif_cfg);
     if (!ppp_netif) { ESP_LOGE(TAG, "esp_netif_new(PPP) failed"); return ESP_FAIL; }
+    wifi_ap_apply_hostname(ppp_netif);
 
     esp_modem_dce_t *dce =
         esp_modem_new_dev(ESP_MODEM_DCE_SIM7600, &dte_cfg, &dce_cfg, ppp_netif);

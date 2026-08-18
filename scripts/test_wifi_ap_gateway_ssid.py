@@ -78,6 +78,40 @@ class WifiApGatewaySsidTest(unittest.TestCase):
         self.assertNotIn("ssid", self.default_config["wifi_ap"])
         self.assertIn("ssid", self.default_config["wifi_sta"])
 
+    def test_hostname使用AP的SSID(self) -> None:
+        declaration = re.search(
+            r"wifi_ap_apply_hostname\s*\((.*?)\);", self.header, re.DOTALL
+        )
+        self.assertIsNotNone(declaration)
+        self.assertIn("esp_netif_t", declaration.group(1))
+        apply = function_body(self.wifi, "wifi_ap_apply_hostname")
+        self.assertIn("generate_ap_ssid", apply)
+        self.assertIn("esp_netif_set_hostname", apply)
+        init = function_body(self.wifi, "wifi_ap_init")
+        start = init.index("esp_wifi_start()")
+        self.assertLess(init.index("wifi_ap_apply_hostname(s_ap_netif)"), start)
+        self.assertLess(init.index("wifi_ap_apply_hostname(s_sta_netif)"), start)
+
+    def test_以太网与4G在DHCP前套用AP_SSID作hostname(self) -> None:
+        eth = (ROOT / "src/ethernet_w5500.c").read_text(encoding="utf-8")
+        cell = (ROOT / "src/cellular_4g.c").read_text(encoding="utf-8")
+        eth_init = function_body(eth, "ethernet_w5500_init")
+        bringup = function_body(cell, "bringup_modem")
+        self.assertIn('#include "wifi_ap.h"', eth)
+        self.assertIn('#include "wifi_ap.h"', cell)
+        self.assertLess(
+            eth_init.index("wifi_ap_apply_hostname(s_eth_netif)"),
+            eth_init.index("esp_eth_start("),
+        )
+        self.assertIn("wifi_ap_apply_hostname(ppp_netif)", bringup)
+
+    def test_编译默认hostname不再是espressif(self) -> None:
+        defaults = (ROOT / "sdkconfig.defaults").read_text(encoding="utf-8")
+        board = (ROOT / "sdkconfig.esp32-s3-devkitc-1").read_text(encoding="utf-8")
+        self.assertIn('CONFIG_LWIP_LOCAL_HOSTNAME="GD6"', defaults)
+        self.assertIn('CONFIG_LWIP_LOCAL_HOSTNAME="GD6"', board)
+        self.assertNotIn('CONFIG_LWIP_LOCAL_HOSTNAME="espressif"', board)
+
 
 if __name__ == "__main__":
     unittest.main()

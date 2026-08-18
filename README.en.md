@@ -209,7 +209,7 @@ After the device starts, open it in a browser:
 - **Ethernet**: `http://<device-IP>`, assigned by the router through DHCP
 - **WiFi AP**: `http://192.168.4.1`; with the default Gateway ID `5a53012a00000288`, connect to the `GD6-5A53012A00000288` access point
 
-The Soft-AP SSID is normally derived from `gateway_conf.gateway_ID` in `/spiffs/global_conf.json` and formatted as `GD6-{UPPERCASE_GATEWAY_ID}`. It falls back to `LGW-Config` only when the Gateway ID is missing or invalid.
+The Soft-AP SSID is normally derived from `gateway_conf.gateway_ID` in `/spiffs/global_conf.json` and formatted as `GD6-{UPPERCASE_GATEWAY_ID}`. It falls back to `LGW-Config` only when the Gateway ID is missing or invalid. The DHCP hostname on Ethernet, Wi-Fi STA, and 4G uses the same SSID instead of the IDF default `espressif`.
 
 Pages include System Overview, Ethernet, WiFi, LNS/LoRa Server, Band and Radio, 4G, Remote MQTT Configuration, Logs, Firmware Upgrade, File System, and User Management.
 
@@ -255,6 +255,7 @@ Pages include System Overview, Ethernet, WiFi, LNS/LoRa Server, Band and Radio, 
 | Uplink driver | `pktfwd`, switchable to `station` |
 | radio_0 / radio_1 center frequencies | 923.6 MHz / 924.4 MHz |
 | WiFi AP SSID / password / IP | `GD6-5A53012A00000288` / `lgw12345678` / `192.168.4.1` |
+| DHCP hostname | Same as the Soft-AP SSID (default `GD6-5A53012A00000288`) |
 | SX1302 SPI frequency | 8 MHz, configurable from 1 to 16 MHz |
 
 > After changing defaults under `data/`, run `uploadfs`. These JSON files are also the restoration targets for factory reset and are embedded in the firmware.

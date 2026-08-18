@@ -32,6 +32,7 @@
 #include "parson.h"
 
 #include "ethernet_w5500.h"
+#include "wifi_ap.h"
 
 static const char *TAG = "w5500";
 
@@ -455,6 +456,7 @@ esp_err_t ethernet_w5500_init(void)
         err = ESP_FAIL;
         goto fail;
     }
+    wifi_ap_apply_hostname(s_eth_netif);
     s_glue = esp_eth_new_netif_glue(s_eth_handle);
     if (s_glue == NULL) {
         ESP_LOGE(TAG, "esp_eth_new_netif_glue returned NULL");

@@ -50,6 +50,10 @@ CONFIG_CELLULAR_RESET_GPIO=42
 CONFIG_SX1302_PIN_POWER_EN=-1
 CONFIG_PERIPH_POWER_EN_GPIO=16
 
+# DHCP hostname fallback before Soft-AP SSID is applied at runtime.
+# Do not leave the IDF default "espressif" on the wire.
+CONFIG_LWIP_LOCAL_HOSTNAME="GD6"
+
 # lwIP BSD socket pool. The IDF default (10) is over-subscribed once the MQTT
 # bridge is enabled: httpd (listen + control + up to max_open_sockets clients)
 # + pkt_fwd (2 UDP) + mqtt_bridge (2 loopback UDP + 1 broker TCP/TLS) easily

@@ -281,6 +281,8 @@ esp_err_t wifi_ap_init(void)
         ESP_LOGE(TAG, "esp_netif_create_default_wifi_sta failed");
         goto fail;
     }
+    wifi_ap_apply_hostname(s_ap_netif);
+    wifi_ap_apply_hostname(s_sta_netif);
 
     /* 3. Set static IP for AP interface */
     esp_netif_dhcps_stop(s_ap_netif);
@@ -406,6 +408,25 @@ bool wifi_ap_is_started(void)
 esp_netif_t *wifi_ap_get_netif(void)
 {
     return s_ap_netif;
+}
+
+esp_err_t wifi_ap_apply_hostname(esp_netif_t *netif)
+{
+    if (!netif) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    char ssid[33] = {0};
+    generate_ap_ssid(ssid, sizeof(ssid));
+    if (!ssid[0]) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    esp_err_t err = esp_netif_set_hostname(netif, ssid);
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "set hostname '%s' failed: %s", ssid, esp_err_to_name(err));
+        return err;
+    }
+    ESP_LOGI(TAG, "hostname=%s", ssid);
+    return ESP_OK;
 }
 
 esp_err_t wifi_ap_config_load(char *ssid, size_t ssid_len,

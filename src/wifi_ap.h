@@ -16,6 +16,9 @@ esp_err_t wifi_ap_deinit(void);
 bool wifi_ap_is_started(void);
 esp_netif_t *wifi_ap_get_netif(void);
 
+/** 用当前 Soft-AP SSID 作为 DHCP hostname 写入 netif（须在该口 DHCP 启动前调用）。 */
+esp_err_t wifi_ap_apply_hostname(esp_netif_t *netif);
+
 /** SSID 从 global_conf.json 的 GatewayID 生成；密码、信道和最大连接数从 wifi_ap.json 加载；输出参数可为 NULL。 */
 esp_err_t wifi_ap_config_load(char *ssid, size_t ssid_len,
                               char *password, size_t pw_len,

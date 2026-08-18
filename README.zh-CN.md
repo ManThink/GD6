@@ -208,7 +208,7 @@ cd frontend && npm run dev        # 本地 dev server（/api/* 经 vite proxy �
 - **以太网**：`http://<设备IP>`（从路由器 DHCP 获取）
 - **WiFi AP**：`http://192.168.4.1`（默认 GatewayID `5a53012a00000288` 对应热点 `GD6-5A53012A00000288`）
 
-Soft-AP SSID 正常情况下由 `/spiffs/global_conf.json` 中的 `gateway_conf.gateway_ID` 生成，格式为 `GD6-{大写 GatewayID}`；仅当 GatewayID 缺失或无效时才回退为 `LGW-Config`。
+Soft-AP SSID 正常情况下由 `/spiffs/global_conf.json` 中的 `gateway_conf.gateway_ID` 生成，格式为 `GD6-{大写 GatewayID}`；仅当 GatewayID 缺失或无效时才回退为 `LGW-Config`。以太网 / Wi-Fi STA / 4G 的 DHCP hostname 与该 SSID 相同（不再使用 IDF 默认的 `espressif`）。
 
 页面：系统概览、以太网、WiFi、LNS/LoRa 服务器、频段与射频、4G、远程 MQTT 配置、日志、固件升级、文件系统、用户管理。
 
@@ -254,6 +254,7 @@ Soft-AP SSID 正常情况下由 `/spiffs/global_conf.json` 中的 `gateway_conf.
 | 上行驱动 | `pktfwd`（可切 `station`） |
 | radio_0 / radio_1 中心频率 | 923.6 MHz / 924.4 MHz |
 | WiFi AP SSID / 密码 / IP | `GD6-5A53012A00000288` / `lgw12345678` / `192.168.4.1` |
+| DHCP hostname | 与 Soft-AP SSID 相同（默认 `GD6-5A53012A00000288`） |
 | SX1302 SPI 频率 | 8 MHz（1–16 MHz 可配） |
 
 > 改完 `data/` 下默认配置后需 `uploadfs`；这些 JSON 同时也是恢复出厂的还原目标（内嵌进固件）。

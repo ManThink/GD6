@@ -9,8 +9,8 @@
 
 1. 把 ``data/regions/<REGION>.json`` 覆盖为 ``data/global_conf.json``
 2. 调用 PlatformIO 构建固件（会把 conf 嵌入固件）与 ``buildfs``
-3. 把分区产物复制到 ``dist/<REGION>/``；完整镜像统一写到 ``dist/full/``，
-   文件名带版本与区域前缀，方便一并上传
+3. 把产物按类型写到 ``dist/<type>/``（firmware / spiffs / full 等），
+   文件名带版本与区域前缀，同类型各区域集中在同一目录，方便一并上传
 4. 全部结束后恢复原先的 ``data/global_conf.json``
 
 用法
@@ -54,7 +54,6 @@ ACTIVE_CONF = ROOT / "data" / "global_conf.json"
 VERSION_FILE = ROOT / "version.txt"
 DEFAULT_ENV = "esp32-s3-devkitc-1"
 DEFAULT_OUT = "dist"
-DEFAULT_FULL_SUBDIR = "full"
 
 # 构建期 PlatformIO 产物路径（相对 .pio/build/<env>/）
 PIO_ARTIFACTS = {
@@ -64,6 +63,19 @@ PIO_ARTIFACTS = {
     "partitions": "partitions.bin",
     "otadata": "ota_data_initial.bin",
     "partition_table": "partition_table/partition-table.bin",
+}
+
+# 产物按类型分目录（不再按区域分子目录）
+ARTIFACT_DIRS = {
+    "firmware": "firmware",
+    "spiffs": "spiffs",
+    "bootloader": "bootloader",
+    "partition_table": "partition-table",
+    "partitions": "partition-table",
+    "otadata": "otadata",
+    "full": "full",
+    "global_conf": "global_conf",
+    "build_info": "build_info",
 }
 
 FLASH_SIZE_BYTES = 8 * 1024 * 1024
@@ -162,22 +174,49 @@ def merge_full_image(parts, output: Path, image_size: int = FLASH_SIZE_BYTES) ->
         temp.unlink(missing_ok=True)
 
 
+def _artifact_path(out_root: Path, kind: str, name: str) -> Path:
+    return out_root / ARTIFACT_DIRS[kind] / name
+
+
+def _rel_to_root(path: Path, out_root: Path) -> str:
+    return path.relative_to(out_root).as_posix()
+
+
+def _remove_legacy_region_artifacts(out_root: Path, region: str, prefix: str) -> None:
+    """清掉旧版 ``dist/<REGION>/`` 残留，避免和按类型分目录的产物并存。"""
+    legacy = out_root / region
+    if not legacy.is_dir():
+        return
+    leftovers = (
+        "%s-firmware.bin" % prefix,
+        "%s-bootloader.bin" % prefix,
+        "%s-partition-table.bin" % prefix,
+        "%s-partitions.bin" % prefix,
+        "%s-otadata.bin" % prefix,
+        "%s-spiffs.bin" % prefix,
+        "%s-global_conf.json" % prefix,
+        "%s-full.bin" % prefix,
+        "build_info.json",
+    )
+    for name in leftovers:
+        (legacy / name).unlink(missing_ok=True)
+    try:
+        next(legacy.iterdir())
+    except StopIteration:
+        legacy.rmdir()
+
+
 def collect_artifacts(
     env: str,
     region: str,
     version: str,
-    out_dir: Path,
+    out_root: Path,
     fs_only: bool,
-    full_dir: Path | None = None,
 ) -> list[str]:
-    """从 .pio/build/<env>/ 收集产物到 out_dir，返回已复制的相对路径列表。
-
-    分区镜像写到 ``out_dir``；完整 Flash 镜像写到 ``full_dir``
-    （缺省则仍落在 ``out_dir``）。
-    """
+    """从 .pio/build/<env>/ 收集产物到 out_root/<type>/，返回相对路径列表。"""
     build_dir = ROOT / ".pio" / "build" / env
-    out_dir.mkdir(parents=True, exist_ok=True)
     prefix = "GD6-%s-%s" % (version, region)
+    _remove_legacy_region_artifacts(out_root, region, prefix)
     copied: list[str] = []
     copied_outputs: dict[str, Path] = {}
 
@@ -198,39 +237,30 @@ def collect_artifacts(
             alt = build_dir / "partitions.bin"
             if alt.is_file():
                 src = alt
-        output = out_dir / name
+        output = _artifact_path(out_root, kind, name)
         copied_outputs[kind] = output
         output.unlink(missing_ok=True)
         if copy_if_exists(src, output):
-            copied.append(name)
+            copied.append(_rel_to_root(output, out_root))
         elif name.endswith("-firmware.bin") or name.endswith("-spiffs.bin"):
             print("WARNING: 缺少产物 %s" % src, flush=True)
 
     # 同步一份本区域 conf，方便核对
-    conf_name = "%s-global_conf.json" % prefix
-    shutil.copy2(ACTIVE_CONF, out_dir / conf_name)
-    copied.append(conf_name)
+    conf_path = _artifact_path(out_root, "global_conf", "%s-global_conf.json" % prefix)
+    conf_path.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(ACTIVE_CONF, conf_path)
+    copied.append(_rel_to_root(conf_path, out_root))
 
-    full_name = "%s-full.bin" % prefix
-    # 旧版本曾把完整镜像放在区域目录，清掉以免和统一目录里的副本混淆
-    (out_dir / full_name).unlink(missing_ok=True)
     full_rel = None
     if not fs_only:
-        dest_dir = full_dir if full_dir is not None else out_dir
-        dest_dir.mkdir(parents=True, exist_ok=True)
         parts = [
             (label, copied_outputs[kind], offset)
             for label, kind, offset in FULL_IMAGE_LAYOUT
         ]
-        full_path = dest_dir / full_name
+        full_path = _artifact_path(out_root, "full", "%s-full.bin" % prefix)
+        full_path.parent.mkdir(parents=True, exist_ok=True)
         merge_full_image(parts, full_path)
-        if dest_dir == out_dir:
-            full_rel = full_name
-        else:
-            try:
-                full_rel = full_path.relative_to(out_dir.parent).as_posix()
-            except ValueError:
-                full_rel = (Path(dest_dir.name) / full_name).as_posix()
+        full_rel = _rel_to_root(full_path, out_root)
         copied.append(full_rel)
 
     # 构建元数据
@@ -250,12 +280,13 @@ def collect_artifacts(
             "spiffs": "0x5A0000",
         },
     }
-    meta_name = "build_info.json"
-    (out_dir / meta_name).write_text(
+    meta_path = _artifact_path(out_root, "build_info", "%s-build_info.json" % prefix)
+    meta_path.parent.mkdir(parents=True, exist_ok=True)
+    meta_path.write_text(
         json.dumps(meta, indent=2, ensure_ascii=False) + "\n",
         encoding="utf-8",
     )
-    copied.append(meta_name)
+    copied.append(_rel_to_root(meta_path, out_root))
     return copied
 
 
@@ -292,14 +323,8 @@ def build_one(
         run_pio(pio, env, [], ROOT)
         run_pio(pio, env, ["buildfs"], ROOT)
 
-    out_dir = out_root / region
-    full_dir = out_root / DEFAULT_FULL_SUBDIR
-    copied = collect_artifacts(
-        env, region, version, out_dir, fs_only, full_dir=full_dir
-    )
-    print("产物 → %s" % out_dir)
-    if not fs_only:
-        print("完整镜像 → %s" % full_dir)
+    copied = collect_artifacts(env, region, version, out_root, fs_only)
+    print("产物 → %s" % out_root)
     for name in copied:
         print("  - %s" % name)
 
@@ -338,8 +363,7 @@ def main(argv: list[str] | None = None) -> int:
         "-o",
         "--output",
         default=DEFAULT_OUT,
-        help="产物根目录（默认 %s；完整镜像在 <output>/%s/）"
-        % (DEFAULT_OUT, DEFAULT_FULL_SUBDIR),
+        help="产物根目录（默认 %s；其下按类型分子目录）" % DEFAULT_OUT,
     )
     args = parser.parse_args(argv)
 
@@ -413,9 +437,7 @@ def main(argv: list[str] | None = None) -> int:
     if failed:
         print("失败区域: %s" % ", ".join(failed))
         return 1
-    print("镜像目录: %s" % out_root)
-    if not args.fs_only:
-        print("完整镜像: %s" % (out_root / DEFAULT_FULL_SUBDIR))
+    print("镜像目录: %s（按类型分目录）" % out_root)
     return 0
 
 

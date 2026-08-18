@@ -150,7 +150,7 @@ python scripts/build_regions.py --list
 python scripts/build_regions.py --activate EU868
 pio run && pio run -t uploadfs
 
-# Build firmware + SPIFFS for every region (partition images in dist/<REGION>/, complete images in dist/full/)
+# Build firmware + SPIFFS for every region (outputs grouped by type under dist/full/, dist/firmware/, etc.)
 python scripts/build_regions.py
 
 # Build selected regions only
@@ -164,12 +164,12 @@ Example output names, using the version from `version.txt`:
 
 | File | Description | Flash Offset |
 |------|-------------|--------------|
-| `dist/full/GD6-<ver>-<REGION>-full.bin` | Complete 8 MiB (8,388,608-byte) flash image (all regions in one directory for batch upload) | `0x0` |
-| `GD6-<ver>-<REGION>-firmware.bin` | Application, including the embedded factory config for the region | `0x20000` |
-| `GD6-<ver>-<REGION>-spiffs.bin` | SPIFFS image, including `global_conf.json` and other files | `0x5A0000` |
-| `GD6-<ver>-<REGION>-bootloader.bin`, etc. | Auxiliary images copied when available for initial flashing | See the flasher README |
-| `GD6-<ver>-<REGION>-global_conf.json` | Copy of the configuration used for the build | — |
-| `build_info.json` | Build metadata and offset table | — |
+| `dist/full/GD6-<ver>-<REGION>-full.bin` | Complete 8 MiB (8,388,608-byte) flash image | `0x0` |
+| `dist/firmware/GD6-<ver>-<REGION>-firmware.bin` | Application, including the embedded factory config for the region | `0x20000` |
+| `dist/spiffs/GD6-<ver>-<REGION>-spiffs.bin` | SPIFFS image, including `global_conf.json` and other files | `0x5A0000` |
+| `dist/bootloader/`, `dist/partition-table/`, `dist/otadata/` | Auxiliary images copied when available for initial flashing | See the flasher README |
+| `dist/global_conf/GD6-<ver>-<REGION>-global_conf.json` | Copy of the configuration used for the build | — |
+| `dist/build_info/GD6-<ver>-<REGION>-build_info.json` | Build metadata and offset table | — |
 
 The complete image is intended for initial whole-chip flashing. First run `python -m esptool --chip esp32s3 erase_flash` to erase the entire flash, then run `python -m esptool --chip esp32s3 write_flash 0x0 GD6-<ver>-<REGION>-full.bin`. This overwrites every partition and all device data; back up any data you need to retain.
 

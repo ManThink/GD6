@@ -98,17 +98,21 @@ class CollectArtifactsTests(unittest.TestCase):
 
     def test_collects_full_image_and_metadata(self):
         out = self.root / "out"
-        full_dir = self.root / "full"
 
         copied = build_regions.collect_artifacts(
-            "test-env", "EU868", "1.2.3", out, False, full_dir=full_dir
+            "test-env", "EU868", "1.2.3", out, False
         )
 
-        full_name = "GD6-1.2.3-EU868-full.bin"
-        full_rel = "full/%s" % full_name
+        full_rel = "full/GD6-1.2.3-EU868-full.bin"
         self.assertIn(full_rel, copied)
-        self.assertFalse((out / full_name).exists())
-        full_image = (full_dir / full_name).read_bytes()
+        self.assertIn("firmware/GD6-1.2.3-EU868-firmware.bin", copied)
+        self.assertIn("spiffs/GD6-1.2.3-EU868-spiffs.bin", copied)
+        self.assertIn("bootloader/GD6-1.2.3-EU868-bootloader.bin", copied)
+        self.assertIn("partition-table/GD6-1.2.3-EU868-partition-table.bin", copied)
+        self.assertIn("otadata/GD6-1.2.3-EU868-otadata.bin", copied)
+        self.assertIn("global_conf/GD6-1.2.3-EU868-global_conf.json", copied)
+        self.assertFalse((out / "EU868").exists())
+        full_image = (out / "full" / "GD6-1.2.3-EU868-full.bin").read_bytes()
         self.assertEqual(len(full_image), 8 * 1024 * 1024)
         for offset, expected in (
             (0x0, b"BOOT"),
@@ -120,63 +124,79 @@ class CollectArtifactsTests(unittest.TestCase):
             self.assertEqual(full_image[offset:offset + len(expected)], expected)
         for gap_start in (0x4, 0x8004, 0xF003, 0x20008, 0x5A0006):
             self.assertEqual(full_image[gap_start:gap_start + 16], b"\xff" * 16)
-        meta = json.loads((out / "build_info.json").read_text(encoding="utf-8"))
+        meta = json.loads(
+            (out / "build_info" / "GD6-1.2.3-EU868-build_info.json").read_text(
+                encoding="utf-8"
+            )
+        )
         self.assertEqual(meta["flash_size"], "8MB")
         self.assertEqual(meta["full_image"], full_rel)
 
     def test_missing_fresh_source_rejects_stale_destination(self):
         out = self.root / "out"
-        full_dir = self.root / "full"
-        out.mkdir()
-        full_dir.mkdir()
         (self.build_dir / "bootloader.bin").unlink()
-        stale_bootloader = out / "GD6-1.2.3-EU868-bootloader.bin"
+        stale_bootloader = out / "bootloader" / "GD6-1.2.3-EU868-bootloader.bin"
+        stale_bootloader.parent.mkdir(parents=True)
         stale_bootloader.write_bytes(b"STALE")
-        stale_full = full_dir / "GD6-1.2.3-EU868-full.bin"
+        stale_full = out / "full" / "GD6-1.2.3-EU868-full.bin"
+        stale_full.parent.mkdir(parents=True)
         stale_full.write_bytes(b"STALE")
 
         with self.assertRaises(SystemExit):
             build_regions.collect_artifacts(
-                "test-env", "EU868", "1.2.3", out, False, full_dir=full_dir
+                "test-env", "EU868", "1.2.3", out, False
             )
 
-        self.assertFalse((out / "GD6-1.2.3-EU868-full.bin").exists())
+        self.assertFalse(stale_bootloader.exists())
         self.assertFalse(stale_full.exists())
 
     def test_fs_only_does_not_create_full_image(self):
         out = self.root / "out"
-        full_dir = self.root / "full"
 
-        build_regions.collect_artifacts(
-            "test-env", "EU868", "1.2.3", out, True, full_dir=full_dir
+        copied = build_regions.collect_artifacts(
+            "test-env", "EU868", "1.2.3", out, True
         )
 
-        meta = json.loads((out / "build_info.json").read_text(encoding="utf-8"))
+        meta = json.loads(
+            (out / "build_info" / "GD6-1.2.3-EU868-build_info.json").read_text(
+                encoding="utf-8"
+            )
+        )
         self.assertIsNone(meta["full_image"])
-        self.assertEqual(list(out.glob("*-full.bin")), [])
-        self.assertEqual(list(full_dir.glob("*-full.bin")), [])
+        self.assertIn("spiffs/GD6-1.2.3-EU868-spiffs.bin", copied)
+        self.assertFalse((out / "full").exists())
+        self.assertFalse((out / "firmware").exists())
 
-    def test_regions_share_one_full_image_directory(self):
-        out_root = self.root / "dist"
-        full_dir = out_root / "full"
+    def test_regions_share_type_directories(self):
+        out = self.root / "dist"
 
         for region in ("EU868", "US915"):
             build_regions.collect_artifacts(
-                "test-env",
-                region,
-                "1.2.3",
-                out_root / region,
-                False,
-                full_dir=full_dir,
+                "test-env", region, "1.2.3", out, False
             )
 
-        names = sorted(p.name for p in full_dir.glob("*-full.bin"))
         self.assertEqual(
-            names,
+            sorted(p.name for p in (out / "full").glob("*-full.bin")),
             ["GD6-1.2.3-EU868-full.bin", "GD6-1.2.3-US915-full.bin"],
         )
-        self.assertEqual(list((out_root / "EU868").glob("*-full.bin")), [])
-        self.assertEqual(list((out_root / "US915").glob("*-full.bin")), [])
+        self.assertEqual(
+            sorted(p.name for p in (out / "firmware").glob("*-firmware.bin")),
+            ["GD6-1.2.3-EU868-firmware.bin", "GD6-1.2.3-US915-firmware.bin"],
+        )
+        self.assertFalse((out / "EU868").exists())
+        self.assertFalse((out / "US915").exists())
+
+    def test_removes_legacy_region_directory_artifacts(self):
+        out = self.root / "dist"
+        legacy = out / "EU868"
+        legacy.mkdir(parents=True)
+        (legacy / "GD6-1.2.3-EU868-firmware.bin").write_bytes(b"OLD")
+        (legacy / "build_info.json").write_text("{}\n", encoding="utf-8")
+
+        build_regions.collect_artifacts("test-env", "EU868", "1.2.3", out, False)
+
+        self.assertFalse(legacy.exists())
+        self.assertTrue((out / "firmware" / "GD6-1.2.3-EU868-firmware.bin").is_file())
 
 
 if __name__ == "__main__":

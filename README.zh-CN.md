@@ -150,7 +150,7 @@ python scripts/build_regions.py --list
 python scripts/build_regions.py --activate EU868
 pio run && pio run -t uploadfs
 
-# 一键打出全部区域的固件 + SPIFFS（分区产物在 dist/<REGION>/，完整镜像在 dist/full/）
+# 一键打出全部区域的固件 + SPIFFS（产物按类型在 dist/full/、dist/firmware/ 等目录）
 python scripts/build_regions.py
 
 # 只打指定区域
@@ -164,12 +164,12 @@ python scripts/build_regions.py --fs-only AS923
 
 | 文件 | 说明 | 烧录偏移 |
 |------|------|----------|
-| `dist/full/GD6-<ver>-<REGION>-full.bin` | 完整 8 MiB（8,388,608 字节）Flash 镜像（各区域集中在此目录，便于一并上传） | `0x0` |
-| `GD6-<ver>-<REGION>-firmware.bin` | App（含该区域出厂 conf 内嵌） | `0x20000` |
-| `GD6-<ver>-<REGION>-spiffs.bin` | SPIFFS（含 `global_conf.json` 等） | `0x5A0000` |
-| `GD6-<ver>-<REGION>-bootloader.bin` 等 | 初烧辅助镜像（有则拷出） | 见 flasher README |
-| `GD6-<ver>-<REGION>-global_conf.json` | 构建时使用的 conf 副本 | — |
-| `build_info.json` | 构建元数据与偏移表 | — |
+| `dist/full/GD6-<ver>-<REGION>-full.bin` | 完整 8 MiB（8,388,608 字节）Flash 镜像 | `0x0` |
+| `dist/firmware/GD6-<ver>-<REGION>-firmware.bin` | App（含该区域出厂 conf 内嵌） | `0x20000` |
+| `dist/spiffs/GD6-<ver>-<REGION>-spiffs.bin` | SPIFFS（含 `global_conf.json` 等） | `0x5A0000` |
+| `dist/bootloader/`、`dist/partition-table/`、`dist/otadata/` | 初烧辅助镜像（有则拷出） | 见 flasher README |
+| `dist/global_conf/GD6-<ver>-<REGION>-global_conf.json` | 构建时使用的 conf 副本 | — |
+| `dist/build_info/GD6-<ver>-<REGION>-build_info.json` | 构建元数据与偏移表 | — |
 
 完整镜像用于整片初烧：先执行 `python -m esptool --chip esp32s3 erase_flash` 擦除整颗 Flash，再执行 `python -m esptool --chip esp32s3 write_flash 0x0 GD6-<ver>-<REGION>-full.bin` 烧录。该操作会覆盖全部分区和设备数据；需要保留的数据请先备份。
 

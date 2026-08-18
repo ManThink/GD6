@@ -250,6 +250,7 @@ static void decide_verdict(wifi_desired_verdict_t *verdict,
                            const wifi_desired_scene_t *scene)
 {
     verdict->kind = kind;
+    verdict->defer_fate = WIFI_DEFER_UNCHANGED;
     if (kind == WIFI_PLAN_UNCHANGED) {
         verdict->action = WIFI_VERDICT_IDLE;
         return;
@@ -261,9 +262,15 @@ static void decide_verdict(wifi_desired_verdict_t *verdict,
     if ((kind == WIFI_PLAN_SOFTAP_DEFER || kind == WIFI_PLAN_RF_OFF_DEFER) &&
         scene->softap_started) {
         verdict->action = WIFI_VERDICT_APPLY_DEFER;
+        if (scene->defer_pending)
+            verdict->defer_fate = WIFI_DEFER_REPLACE;
         return;
     }
     verdict->action = WIFI_VERDICT_APPLY_NOW;
+    if (scene->defer_pending)
+        verdict->defer_fate = (kind == WIFI_PLAN_STA_NOW)
+            ? WIFI_DEFER_REFRESH
+            : WIFI_DEFER_CANCEL;
 }
 
 esp_err_t wifi_desired_commit(const wifi_desired_patch_t *patch,

@@ -25,7 +25,7 @@ static const char *TAG = "factory_reset";
 
 #define FACTORY_BTN_GPIO           48
 #define FACTORY_BTN_ACTIVE_LEVEL    0      /* 低电平有效 */
-#define BTN_AP_MS                2000      /* >=2s 松手 -> 打开 WiFi AP */
+#define BTN_AP_MS                2000      /* >=2s 松手 -> 打开 Wi-Fi 射频 */
 #define BTN_FACTORY_MS           5000      /* >=5s     -> 恢复出厂 */
 #define FACTORY_DEBOUNCE_MS        30
 #define FACTORY_TASK_STACK       8192   /* 恢复路径含 SPIFFS fwrite + NVS + 日志，较吃栈，留足余量 */
@@ -197,10 +197,10 @@ static void factory_reset_perform(void)
     esp_restart();                     /* 不返回 */
 }
 
-/* 长按 2~5s 松手：永久开启 WiFi 并拉起 AP，不重启。 */
+/* 长按 2~5s 松手：打开 Wi-Fi 射频并拉起 Soft-AP，不重启。 */
 static void open_wifi_ap(void)
 {
-    ESP_LOGW(TAG, "button: enabling WiFi AP (held >= %d ms)", BTN_AP_MS);
+    ESP_LOGW(TAG, "button: enabling Wi-Fi radio (held >= %d ms)", BTN_AP_MS);
     status_led_solid(true);                 /* 短暂常亮确认接管 */
     wifi_desired_patch_t p;
     memset(&p, 0, sizeof(p));
@@ -250,7 +250,7 @@ static void worker_task(void *arg)
             if (held_ms >= BTN_FACTORY_MS) {
                 factory_reset_perform();      /* 不返回（重启） */
             }
-            /* 首次跨过开 AP 档：常亮提示"松手即开 AP"。 */
+            /* 首次跨过开射频档：常亮提示「松手即开 Wi-Fi 射频」。 */
             if (!ap_armed && held_ms >= BTN_AP_MS) {
                 ap_armed = true;
                 status_led_solid(true);
@@ -273,7 +273,7 @@ static void worker_task(void *arg)
             vTaskDelay(pdMS_TO_TICKS(FACTORY_DEBOUNCE_MS));
             if (!btn_pressed()) {
                 int64_t final_ms = (esp_timer_get_time() - t0) / 1000;
-                if (final_ms >= BTN_AP_MS) open_wifi_ap();  /* 2~5s 松手 -> 开 AP */
+                if (final_ms >= BTN_AP_MS) open_wifi_ap();  /* 2~5s 松手 -> 开射频 */
                 break;                                       /* <2s -> 无动作 */
             }
         }
@@ -305,7 +305,7 @@ esp_err_t factory_reset_init(void)
     err = gpio_isr_handler_add(FACTORY_BTN_GPIO, btn_isr, s_worker);
     if (err != ESP_OK) { ESP_LOGE(TAG, "isr_handler_add: %s", esp_err_to_name(err)); return err; }
 
-    ESP_LOGI(TAG, "button on GPIO%d: hold %d ms -> WiFi AP, %d ms -> factory reset",
+    ESP_LOGI(TAG, "button on GPIO%d: hold %d ms -> Wi-Fi radio on, %d ms -> factory reset",
              FACTORY_BTN_GPIO, BTN_AP_MS, BTN_FACTORY_MS);
     return ESP_OK;
 }

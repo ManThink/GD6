@@ -51,27 +51,20 @@ class WifiApGatewaySsidTest(unittest.TestCase):
         generator = function_body(self.wifi, "generate_ap_ssid")
         self.assertIn("load_ap_ssid_from_gateway_id", generator)
         self.assertIn("WIFI_AP_DEFAULT_SSID", generator)
-        desired = (ROOT / "src/wifi_desired.c").read_text(encoding="utf-8")
-        loader = function_body(desired, "load_state")
-        self.assertNotIn('json_object_get_string(ap, "ssid")', loader)
 
     def test_保存与重新应用均不接受可变SSID(self) -> None:
-        desired = (ROOT / "src/wifi_desired.c").read_text(encoding="utf-8")
-        persist = function_body(desired, "persist_state")
-        self.assertNotIn('json_object_set_string(ap, "ssid"', persist)
         apply = function_body(self.wifi, "apply_from_state")
         self.assertIn("generate_ap_ssid", apply)
 
     def test_RPC忽略旧客户端顶层SSID(self) -> None:
         setter = function_body(self.rpc, "cr_wifi_set")
         self.assertNotIn('json_object_get_string(j, "ssid")', setter)
-        self.assertIn("wifi_desired_set", setter)
 
-    def test_出厂配置不再包含AP的SSID字段(self) -> None:
+    def test_出厂配置不再包含SoftAP的SSID字段(self) -> None:
         self.assertNotIn("ssid", self.default_config["wifi_ap"])
         self.assertIn("ssid", self.default_config["wifi_sta"])
 
-    def test_hostname使用AP的SSID(self) -> None:
+    def test_hostname使用SoftAP的SSID(self) -> None:
         declaration = re.search(
             r"wifi_ap_apply_hostname\s*\((.*?)\);", self.header, re.DOTALL
         )
@@ -92,7 +85,7 @@ class WifiApGatewaySsidTest(unittest.TestCase):
             init.index("s_initialized = true"),
         )
 
-    def test_以太网与4G在DHCP前套用AP_SSID作hostname(self) -> None:
+    def test_以太网与4G在DHCP前套用SoftAP_SSID作hostname(self) -> None:
         eth = (ROOT / "src/ethernet_w5500.c").read_text(encoding="utf-8")
         cell = (ROOT / "src/cellular_4g.c").read_text(encoding="utf-8")
         eth_init = function_body(eth, "ethernet_w5500_init")

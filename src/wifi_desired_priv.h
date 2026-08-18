@@ -38,9 +38,18 @@ typedef enum {
     WIFI_VERDICT_IDLE,
 } wifi_desired_verdict_action_t;
 
+/* 推迟命运：不入库、不进 GET、不进线协议。 */
+typedef enum {
+    WIFI_DEFER_UNCHANGED = 0,
+    WIFI_DEFER_REFRESH,
+    WIFI_DEFER_CANCEL,
+    WIFI_DEFER_REPLACE,
+} wifi_desired_defer_fate_t;
+
 typedef struct {
     wifi_desired_verdict_action_t action;
     wifi_apply_kind_t kind;
+    wifi_desired_defer_fate_t defer_fate;
 } wifi_desired_verdict_t;
 
 void wifi_desired_set_store_path(const char *path);

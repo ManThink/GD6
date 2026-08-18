@@ -53,11 +53,11 @@ static void wifi_event_cb(void *arg, esp_event_base_t base, int32_t id, void *da
 {
     switch (id) {
     case WIFI_EVENT_AP_START:
-        ESP_LOGI(TAG, "AP started");
+        ESP_LOGI(TAG, "Soft-AP started");
         xEventGroupSetBits(s_ap_event_grp, BIT_AP_STARTED);
         break;
     case WIFI_EVENT_AP_STOP:
-        ESP_LOGI(TAG, "AP stopped");
+        ESP_LOGI(TAG, "Soft-AP stopped");
         xEventGroupClearBits(s_ap_event_grp, BIT_AP_STARTED);
         break;
     case WIFI_EVENT_AP_STACONNECTED: {
@@ -148,7 +148,7 @@ static void generate_ap_ssid(char *ssid, size_t ssid_len)
 
     strncpy(ssid, WIFI_AP_DEFAULT_SSID, ssid_len - 1);
     ssid[ssid_len - 1] = '\0';
-    ESP_LOGE(TAG, "gateway_ID missing or invalid; using fallback AP SSID");
+    ESP_LOGE(TAG, "gateway_ID missing or invalid; using fallback Soft-AP SSID");
 }
 
 static void apply_lock(void)
@@ -221,7 +221,7 @@ static void apply_from_state(const wifi_desired_state_t *st, wifi_apply_kind_t k
             }
             s_sta_enabled = true;
             if (!s_wifi_enabled || !s_initialized) {
-                ESP_LOGW(TAG, "STA 期望态已写入；射频未开");
+                ESP_LOGW(TAG, "STA 凭据已写入电台；Wi-Fi 射频未开");
                 return;
             }
             esp_err_t err = esp_wifi_start();
@@ -258,7 +258,7 @@ static void apply_from_state(const wifi_desired_state_t *st, wifi_apply_kind_t k
     if (s_initialized) {
         esp_err_t err = esp_wifi_set_config(WIFI_IF_AP, &ap_cfg);
         if (err != ESP_OK) {
-            ESP_LOGE(TAG, "AP set_config: %s", esp_err_to_name(err));
+            ESP_LOGE(TAG, "Soft-AP set_config: %s", esp_err_to_name(err));
         }
     }
 
@@ -555,7 +555,13 @@ esp_err_t wifi_desired_execute(const wifi_desired_state_t *state,
 
     if (verdict->action == WIFI_VERDICT_APPLY_NOW) {
         apply_lock();
-        s_defer_valid = false;
+        if (verdict->defer_fate == WIFI_DEFER_REFRESH) {
+            /* 槽内类别保持，只换成最新期望态；不重置到期点。 */
+            if (s_defer_valid)
+                s_defer_state = *state;
+        } else if (verdict->defer_fate == WIFI_DEFER_CANCEL) {
+            s_defer_valid = false;
+        }
         apply_from_state(state, verdict->kind);
         apply_unlock();
         return ESP_OK;
@@ -595,7 +601,7 @@ esp_err_t wifi_desired_boot(void)
     wifi_desired_load(&st);
     if (!st.rf_enabled) {
         s_wifi_enabled = false;
-        ESP_LOGW(TAG, "WiFi disabled by 期望态; radio not started");
+        ESP_LOGW(TAG, "Wi-Fi 射频在期望态里是关; radio not started");
         return ESP_OK;
     }
 

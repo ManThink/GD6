@@ -111,6 +111,7 @@ static void test_enable_sta_with_stored_ssid_is_sta_now(void)
     expect(strcmp(st.sta_password, "office-pw") == 0, "STA password kept");
     expect(verdict.kind == WIFI_PLAN_STA_NOW, "kind STA_NOW");
     expect(verdict.action == WIFI_VERDICT_APPLY_NOW, "STA 启用 is APPLY_NOW");
+    expect(verdict.defer_fate == WIFI_DEFER_UNCHANGED, "no pending stays UNCHANGED");
 
     wifi_desired_view_t v;
     expect(wifi_desired_get(&v) == ESP_OK, "get after enable");
@@ -489,6 +490,7 @@ static void test_identity_while_defer_pending_is_idle(void)
     expect(commit_at(&p, scene, &st, &view, &verdict) == ESP_OK,
            "identity while defer pending");
     expect(verdict.action == WIFI_VERDICT_IDLE, "identity stays IDLE");
+    expect(verdict.defer_fate == WIFI_DEFER_UNCHANGED, "identity does not touch pending");
     expect(st.channel == 1, "stored channel unchanged");
     remove(path);
 }
@@ -522,6 +524,7 @@ static void test_radio_on_while_defer_pending_applies_now(void)
     expect(verdict.kind == WIFI_PLAN_RF_ON_NOW, "kind RF_ON_NOW");
     expect(verdict.action == WIFI_VERDICT_APPLY_NOW,
            "radio on invalidates pending defer");
+    expect(verdict.defer_fate == WIFI_DEFER_CANCEL, "radio on cancels pending defer");
     remove(path);
 }
 
@@ -549,6 +552,7 @@ static void test_softap_change_while_defer_pending_replaces(void)
     expect(verdict.kind == WIFI_PLAN_SOFTAP_DEFER, "kind Soft-AP change");
     expect(verdict.action == WIFI_VERDICT_APPLY_DEFER,
            "pending defer is replaced not dropped");
+    expect(verdict.defer_fate == WIFI_DEFER_REPLACE, "Soft-AP change replaces pending");
     remove(path);
 }
 
@@ -621,6 +625,139 @@ static void test_out_of_range_channel_get_matches_file(void)
     remove(path);
 }
 
+static void test_sta_enable_while_defer_pending_refreshes(void)
+{
+    const char *path = "wifi_desired_sta_refresh.json";
+    write_file(path,
+               "{\n"
+               "  \"wifi_enabled\": true,\n"
+               "  \"wifi_ap\": {\"password\": \"ap-secret\", \"channel\": 11, \"max_connections\": 4},\n"
+               "  \"wifi_sta\": {\"enabled\": false, \"ssid\": \"Office\", \"password\": \"office-pw\"}\n"
+               "}\n");
+    wifi_desired_set_store_path(path);
+
+    wifi_desired_patch_t p;
+    memset(&p, 0, sizeof(p));
+    p.has_sta = true;
+    p.sta.has_enabled = true;
+    p.sta.enabled = true;
+
+    wifi_desired_scene_t scene = scene_started();
+    scene.defer_pending = true;
+
+    wifi_desired_state_t st;
+    wifi_desired_view_t view;
+    wifi_desired_verdict_t verdict;
+    expect(commit_at(&p, scene, &st, &view, &verdict) == ESP_OK,
+           "commit STA enable while defer pending");
+    expect(st.sta_enabled == true, "STA 启用 written");
+    expect(st.channel == 11, "Soft-AP channel kept from pending persist");
+    expect(strcmp(st.sta_ssid, "Office") == 0, "STA ssid kept");
+    expect(verdict.kind == WIFI_PLAN_STA_NOW, "kind STA_NOW");
+    expect(verdict.action == WIFI_VERDICT_APPLY_NOW, "STA is APPLY_NOW");
+    expect(verdict.defer_fate == WIFI_DEFER_REFRESH, "pending Soft-AP work is refreshed");
+
+    wifi_desired_view_t got;
+    expect(wifi_desired_get(&got) == ESP_OK, "GET after STA refresh");
+    expect(got.sta.enabled == true, "GET STA enabled");
+    expect(got.channel == 11, "GET keeps pending Soft-AP channel");
+
+    JSON_Value *root = json_parse_file(path);
+    expect(root != NULL, "refresh file readable");
+    if (root) {
+        JSON_Object *obj = json_value_get_object(root);
+        JSON_Object *sta = obj ? json_object_get_object(obj, "wifi_sta") : NULL;
+        JSON_Object *ap = obj ? json_object_get_object(obj, "wifi_ap") : NULL;
+        expect(sta && json_object_get_boolean(sta, "enabled") == 1, "file STA enabled");
+        expect(ap && json_object_get_number(ap, "channel") == 11, "file channel 11");
+        json_value_free(root);
+    }
+    remove(path);
+}
+
+static void test_sta_creds_while_defer_pending_refreshes(void)
+{
+    const char *path = "wifi_desired_sta_creds_refresh.json";
+    write_file(path,
+               "{\n"
+               "  \"wifi_enabled\": true,\n"
+               "  \"wifi_ap\": {\"password\": \"ap-secret\", \"channel\": 11, \"max_connections\": 4},\n"
+               "  \"wifi_sta\": {\"enabled\": true, \"ssid\": \"Office\", \"password\": \"office-pw\"}\n"
+               "}\n");
+    wifi_desired_set_store_path(path);
+
+    wifi_desired_patch_t p;
+    memset(&p, 0, sizeof(p));
+    p.has_sta = true;
+    p.sta.has_ssid = true;
+    strncpy(p.sta.ssid, "Plant", sizeof(p.sta.ssid) - 1);
+    p.sta.has_password = true;
+    strncpy(p.sta.password, "plant-pw", sizeof(p.sta.password) - 1);
+
+    wifi_desired_scene_t scene = scene_started();
+    scene.defer_pending = true;
+
+    wifi_desired_state_t st;
+    wifi_desired_view_t view;
+    wifi_desired_verdict_t verdict;
+    expect(commit_at(&p, scene, &st, &view, &verdict) == ESP_OK,
+           "commit STA creds while defer pending");
+    expect(st.sta_enabled == true, "STA 启用 unchanged");
+    expect(strcmp(st.sta_ssid, "Plant") == 0, "STA ssid updated");
+    expect(strcmp(st.sta_password, "plant-pw") == 0, "STA password updated");
+    expect(st.channel == 11, "Soft-AP channel kept");
+    expect(verdict.kind == WIFI_PLAN_STA_NOW, "kind STA_NOW");
+    expect(verdict.action == WIFI_VERDICT_APPLY_NOW, "STA creds APPLY_NOW");
+    expect(verdict.defer_fate == WIFI_DEFER_REFRESH, "creds refresh pending Soft-AP");
+    expect(view.sta.enabled == true, "view STA still enabled");
+    expect(view.channel == 11, "view keeps Soft-AP channel");
+    remove(path);
+}
+
+static void test_sta_disable_while_defer_pending_refreshes(void)
+{
+    const char *path = "wifi_desired_sta_off_refresh.json";
+    write_file(path,
+               "{\n"
+               "  \"wifi_enabled\": true,\n"
+               "  \"wifi_ap\": {\"password\": \"new-ap\", \"channel\": 6, \"max_connections\": 8},\n"
+               "  \"wifi_sta\": {\"enabled\": true, \"ssid\": \"Office\", \"password\": \"office-pw\"}\n"
+               "}\n");
+    wifi_desired_set_store_path(path);
+
+    wifi_desired_patch_t p;
+    memset(&p, 0, sizeof(p));
+    p.has_sta = true;
+    p.sta.has_enabled = true;
+    p.sta.enabled = false;
+
+    wifi_desired_scene_t scene = scene_started();
+    scene.defer_pending = true;
+
+    wifi_desired_state_t st;
+    wifi_desired_view_t view;
+    wifi_desired_verdict_t verdict;
+    expect(commit_at(&p, scene, &st, &view, &verdict) == ESP_OK,
+           "commit STA disable while defer pending");
+    expect(st.sta_enabled == false, "STA 启用 off");
+    expect(strcmp(st.sta_ssid, "Office") == 0, "STA ssid kept");
+    expect(strcmp(st.sta_password, "office-pw") == 0, "STA password kept");
+    expect(st.channel == 6, "Soft-AP channel kept");
+    expect(strcmp(st.password, "new-ap") == 0, "Soft-AP password kept");
+    expect(verdict.kind == WIFI_PLAN_STA_NOW, "kind STA_NOW");
+    expect(verdict.action == WIFI_VERDICT_APPLY_NOW, "disable STA APPLY_NOW");
+    expect(verdict.defer_fate == WIFI_DEFER_REFRESH, "disable STA refreshes pending");
+
+    wifi_desired_view_t got;
+    expect(wifi_desired_get(&got) == ESP_OK, "GET after disable refresh");
+    expect(got.sta.enabled == false, "GET STA disabled");
+    expect(strcmp(got.sta.ssid, "Office") == 0, "GET STA ssid kept");
+    expect(got.sta.password_set == true, "GET STA password_set");
+    expect(got.channel == 6, "GET Soft-AP channel");
+    expect(got.max_connections == 8, "GET Soft-AP max_connections");
+    remove(path);
+}
+
 int main(void)
 {
     test_missing_file_empty_patch_uses_defaults();
@@ -643,6 +780,9 @@ int main(void)
     test_softap_change_while_defer_pending_replaces();
     test_defer_pending_needs_execute_fails_if_stack_down();
     test_out_of_range_channel_get_matches_file();
+    test_sta_enable_while_defer_pending_refreshes();
+    test_sta_creds_while_defer_pending_refreshes();
+    test_sta_disable_while_defer_pending_refreshes();
     if (g_fails) {
         fprintf(stderr, "%d failure(s)\n", g_fails);
         return 1;

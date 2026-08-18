@@ -644,7 +644,13 @@ static esp_err_t cr_wifi_set(const char *body, char **resp, int *status)
 
     JSON_Object *sta_in = json_object_get_object(j, "sta");
     if (sta_in) {
-        bool sta_en = json_object_get_boolean(sta_in, "enabled") == 1;
+        /* 省略 STA 启用则回读已存开关，不得默认 false。 */
+        bool sta_en = false;
+        if (json_has(sta_in, "enabled")) {
+            sta_en = json_object_get_boolean(sta_in, "enabled") == 1;
+        } else {
+            wifi_sta_config_load(NULL, 0, NULL, 0, &sta_en);
+        }
         const char *sta_ssid = json_object_get_string(sta_in, "ssid");
         const char *sta_pw   = json_object_get_string(sta_in, "password");
         wifi_sta_config_save(sta_ssid ? sta_ssid : "", sta_pw ? sta_pw : "", sta_en);

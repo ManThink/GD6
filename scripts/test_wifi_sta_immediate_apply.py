@@ -120,6 +120,17 @@ class WifiStaImmediateApplyTest(unittest.TestCase):
             reapply.index("esp_wifi_set_config"),
         )
 
+    def test_省略STA启用时必须回读已存开关(self) -> None:
+        """ADR-0001：sta 在但 enabled 省略时不得默认 false，须先 load 再 save。
+        显式 enabled 仍须读请求值，不能无条件回读覆盖。"""
+        setter = function_body(self.rpc, "cr_wifi_set")
+        sta_obj = setter.index('json_object_get_object(j, "sta")')
+        save = setter.index("wifi_sta_config_save", sta_obj)
+        sta_block = setter[sta_obj:save]
+        self.assertIn('json_has(sta_in, "enabled")', sta_block)
+        self.assertIn("wifi_sta_config_load", sta_block)
+        self.assertIn('json_object_get_boolean(sta_in, "enabled")', sta_block)
+
     def test_STA断开前必须关掉自动重连(self) -> None:
         body = function_body(self.wifi, "sta_reapply_task")
         disconnect = body.index("esp_wifi_disconnect")

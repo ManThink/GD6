@@ -298,9 +298,9 @@ Remote Config MQTT 连接成功后立即向现有 `topic_resp` 发布一次综�
 | `password` | string | SET-only；非空时更新 AP 密码，空串保留旧密码；固定 `char[65]` 缓冲最多保留 64 bytes |
 | `channel` | number | 可选；RPC 层直接转为 `uint8_t`，客户端应使用合法 Wi-Fi 信道 |
 | `max_connections` | number | 可选；RPC 层直接转为 `uint8_t`，客户端应使用正整数 |
-| `sta.enabled` | boolean | STA 对象内字段；未做严格类型检查；STA 对象存在但该字段缺失时按 `false` 持久化并用于本次重配 |
-| `sta.ssid` | string | 非空时更新持久化值；缺失或空串时文件可能保留旧 SSID，但本次异步重配参数仍使用空串，运行时 STA 会被视为禁用 |
-| `sta.password` | string | SET-only；缺失或空串时文件和本次重配均使用旧密码；不能通过空串清除 |
+| `sta.enabled` | boolean | STA 对象内字段；未做严格类型检查；省略时不改已存 STA 启用，本次重配使用回读值 |
+| `sta.ssid` | string | 非空时更新持久化 SSID；省略或空串不改已存 SSID，本次重配使用回读值。空串不是禁用 |
+| `sta.password` | string | SET-only；省略或空串时文件和本次重配均使用旧密码；不能通过空串清除 |
 
 `password_set` 和 `sta.password_set` 是 GET-only 状态字段，SET 中不会处理。
 
@@ -332,8 +332,9 @@ Remote Config MQTT 连接成功后立即向现有 `topic_resp` 发布一次综�
 - AP SSID 是只读派生值：正常情况下由 `global_conf.json` 的 GatewayID 生成 `GD6-{大写 GatewayID}`，仅 GatewayID 缺失或无效时回退为 `LGW-Config`；旧顶层 `ssid` 字段接受但忽略，不能改变 AP SSID。
 - AP SET 在写盘前只把密码静默截断为最多 64 bytes，不返回 `400`。这里是 byte 上限，不是 Unicode 字符数；超长 UTF-8 还可能在多字节字符中间截断，客户端必须在 UTF-8 编码后限制长度。
 - STA 保存函数可把更长原文写入文件，但 GET 和运行时异步重配分别使用 `char[33]`、`char[65]`，因此回读/实际使用仍最多为 32/64 bytes，可能与文件内容不一致。客户端应对 AP 和 STA 都采用 32/64-byte 安全上限。
-- `sta` 不是安全的字段级增量对象：一旦请求包含 `sta`，固件就用请求侧 `enabled`、`ssid` 组装本次异步重配参数。尤其是省略/置空 `sta.ssid` 时，文件可能保留旧 SSID，但约 500 ms 后的任务仍以空 SSID 断开连接，并令运行时 STA 视为禁用；即使同时发送 `sta.enabled=true` 也不会连接。
-- 客户端提交 `sta` 时应发送完整期望状态：明确的 `sta.enabled`、非空且不超过 32 bytes 的 `sta.ssid`，以及需要使用的非空 `sta.password`；若有意沿用已保存密码，可以省略 password，但必须先确认设备已有正确密码。不要用只含 `sta.enabled` 或只含 `sta.password` 的对象做增量更新。
+- `sta` 是字段级合并对象（见 `docs/adr/0001-wifi-sta-field-merge.md`）。请求包含 `sta` 时，只覆盖显式的 `enabled` 以及非空的 `ssid`/`password`。省略或空串的 `ssid`/`password` 保留已存 STA 凭据；省略 `enabled` 保留已存 STA 启用。约 500 ms 后的任务按合并结果重配：STA 启用为真且回读 SSID 非空则关联，否则不关联。
+- 禁用 STA 但保留凭据：发送 `sta.enabled=false`。关闭 Soft-AP 与 STA 共用的 Wi-Fi 射频：发送顶层 `enabled=false`。不提供「STA 启用为真但先不关联」，也不能用空串忘记凭据；清除凭据只能恢复出厂或写入新的非空 SSID。
+- 客户端可以只发送要改的字段。例如只打开 STA：`{"sta":{"enabled":true}}`（用已存凭据关联）；只换网且保持开关：`{"sta":{"ssid":"<ssid>","password":"<password>"}}`。有意沿用已存密码时可省略 `password`，但必须先确认设备已有正确密码。`ssid` 非空时仍不超过 32 bytes。
 
 #### 成功响应
 

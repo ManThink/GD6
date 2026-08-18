@@ -150,7 +150,7 @@ python scripts/build_regions.py --list
 python scripts/build_regions.py --activate EU868
 pio run && pio run -t uploadfs
 
-# Build firmware + SPIFFS for every region (outputs go to dist/<REGION>/)
+# Build firmware + SPIFFS for every region (partition images in dist/<REGION>/, complete images in dist/full/)
 python scripts/build_regions.py
 
 # Build selected regions only
@@ -164,7 +164,7 @@ Example output names, using the version from `version.txt`:
 
 | File | Description | Flash Offset |
 |------|-------------|--------------|
-| `GD6-<ver>-<REGION>-full.bin` | Complete 8 MiB (8,388,608-byte) flash image | `0x0` |
+| `dist/full/GD6-<ver>-<REGION>-full.bin` | Complete 8 MiB (8,388,608-byte) flash image (all regions in one directory for batch upload) | `0x0` |
 | `GD6-<ver>-<REGION>-firmware.bin` | Application, including the embedded factory config for the region | `0x20000` |
 | `GD6-<ver>-<REGION>-spiffs.bin` | SPIFFS image, including `global_conf.json` and other files | `0x5A0000` |
 | `GD6-<ver>-<REGION>-bootloader.bin`, etc. | Auxiliary images copied when available for initial flashing | See the flasher README |

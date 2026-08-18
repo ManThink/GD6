@@ -9,7 +9,8 @@
 
 1. 把 ``data/regions/<REGION>.json`` 覆盖为 ``data/global_conf.json``
 2. 调用 PlatformIO 构建固件（会把 conf 嵌入固件）与 ``buildfs``
-3. 把产物复制到 ``dist/<REGION>/``，文件名带版本与区域前缀
+3. 把分区产物复制到 ``dist/<REGION>/``；完整镜像统一写到 ``dist/full/``，
+   文件名带版本与区域前缀，方便一并上传
 4. 全部结束后恢复原先的 ``data/global_conf.json``
 
 用法
@@ -53,6 +54,7 @@ ACTIVE_CONF = ROOT / "data" / "global_conf.json"
 VERSION_FILE = ROOT / "version.txt"
 DEFAULT_ENV = "esp32-s3-devkitc-1"
 DEFAULT_OUT = "dist"
+DEFAULT_FULL_SUBDIR = "full"
 
 # 构建期 PlatformIO 产物路径（相对 .pio/build/<env>/）
 PIO_ARTIFACTS = {
@@ -166,8 +168,13 @@ def collect_artifacts(
     version: str,
     out_dir: Path,
     fs_only: bool,
+    full_dir: Path | None = None,
 ) -> list[str]:
-    """从 .pio/build/<env>/ 收集产物到 out_dir，返回已复制的相对路径列表。"""
+    """从 .pio/build/<env>/ 收集产物到 out_dir，返回已复制的相对路径列表。
+
+    分区镜像写到 ``out_dir``；完整 Flash 镜像写到 ``full_dir``
+    （缺省则仍落在 ``out_dir``）。
+    """
     build_dir = ROOT / ".pio" / "build" / env
     out_dir.mkdir(parents=True, exist_ok=True)
     prefix = "GD6-%s-%s" % (version, region)
@@ -205,13 +212,26 @@ def collect_artifacts(
     copied.append(conf_name)
 
     full_name = "%s-full.bin" % prefix
+    # 旧版本曾把完整镜像放在区域目录，清掉以免和统一目录里的副本混淆
+    (out_dir / full_name).unlink(missing_ok=True)
+    full_rel = None
     if not fs_only:
+        dest_dir = full_dir if full_dir is not None else out_dir
+        dest_dir.mkdir(parents=True, exist_ok=True)
         parts = [
             (label, copied_outputs[kind], offset)
             for label, kind, offset in FULL_IMAGE_LAYOUT
         ]
-        merge_full_image(parts, out_dir / full_name)
-        copied.append(full_name)
+        full_path = dest_dir / full_name
+        merge_full_image(parts, full_path)
+        if dest_dir == out_dir:
+            full_rel = full_name
+        else:
+            try:
+                full_rel = full_path.relative_to(out_dir.parent).as_posix()
+            except ValueError:
+                full_rel = (Path(dest_dir.name) / full_name).as_posix()
+        copied.append(full_rel)
 
     # 构建元数据
     meta = {
@@ -221,7 +241,7 @@ def collect_artifacts(
         "built_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "files": copied,
         "flash_size": "8MB",
-        "full_image": full_name if not fs_only else None,
+        "full_image": full_rel,
         "flash_offsets": {
             "bootloader": "0x0",
             "partition-table": "0x8000",
@@ -273,8 +293,13 @@ def build_one(
         run_pio(pio, env, ["buildfs"], ROOT)
 
     out_dir = out_root / region
-    copied = collect_artifacts(env, region, version, out_dir, fs_only)
+    full_dir = out_root / DEFAULT_FULL_SUBDIR
+    copied = collect_artifacts(
+        env, region, version, out_dir, fs_only, full_dir=full_dir
+    )
     print("产物 → %s" % out_dir)
+    if not fs_only:
+        print("完整镜像 → %s" % full_dir)
     for name in copied:
         print("  - %s" % name)
 
@@ -313,7 +338,8 @@ def main(argv: list[str] | None = None) -> int:
         "-o",
         "--output",
         default=DEFAULT_OUT,
-        help="产物根目录（默认 %s）" % DEFAULT_OUT,
+        help="产物根目录（默认 %s；完整镜像在 <output>/%s/）"
+        % (DEFAULT_OUT, DEFAULT_FULL_SUBDIR),
     )
     args = parser.parse_args(argv)
 
@@ -388,6 +414,8 @@ def main(argv: list[str] | None = None) -> int:
         print("失败区域: %s" % ", ".join(failed))
         return 1
     print("镜像目录: %s" % out_root)
+    if not args.fs_only:
+        print("完整镜像: %s" % (out_root / DEFAULT_FULL_SUBDIR))
     return 0
 
 

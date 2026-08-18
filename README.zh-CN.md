@@ -150,7 +150,7 @@ python scripts/build_regions.py --list
 python scripts/build_regions.py --activate EU868
 pio run && pio run -t uploadfs
 
-# 一键打出全部区域的固件 + SPIFFS（产物在 dist/<REGION>/）
+# 一键打出全部区域的固件 + SPIFFS（分区产物在 dist/<REGION>/，完整镜像在 dist/full/）
 python scripts/build_regions.py
 
 # 只打指定区域
@@ -164,7 +164,7 @@ python scripts/build_regions.py --fs-only AS923
 
 | 文件 | 说明 | 烧录偏移 |
 |------|------|----------|
-| `GD6-<ver>-<REGION>-full.bin` | 完整 8 MiB（8,388,608 字节）Flash 镜像 | `0x0` |
+| `dist/full/GD6-<ver>-<REGION>-full.bin` | 完整 8 MiB（8,388,608 字节）Flash 镜像（各区域集中在此目录，便于一并上传） | `0x0` |
 | `GD6-<ver>-<REGION>-firmware.bin` | App（含该区域出厂 conf 内嵌） | `0x20000` |
 | `GD6-<ver>-<REGION>-spiffs.bin` | SPIFFS（含 `global_conf.json` 等） | `0x5A0000` |
 | `GD6-<ver>-<REGION>-bootloader.bin` 等 | 初烧辅助镜像（有则拷出） | 见 flasher README |

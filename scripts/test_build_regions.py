@@ -98,14 +98,17 @@ class CollectArtifactsTests(unittest.TestCase):
 
     def test_collects_full_image_and_metadata(self):
         out = self.root / "out"
+        full_dir = self.root / "full"
 
         copied = build_regions.collect_artifacts(
-            "test-env", "EU868", "1.2.3", out, False
+            "test-env", "EU868", "1.2.3", out, False, full_dir=full_dir
         )
 
         full_name = "GD6-1.2.3-EU868-full.bin"
-        self.assertIn(full_name, copied)
-        full_image = (out / full_name).read_bytes()
+        full_rel = "full/%s" % full_name
+        self.assertIn(full_rel, copied)
+        self.assertFalse((out / full_name).exists())
+        full_image = (full_dir / full_name).read_bytes()
         self.assertEqual(len(full_image), 8 * 1024 * 1024)
         for offset, expected in (
             (0x0, b"BOOT"),
@@ -119,30 +122,61 @@ class CollectArtifactsTests(unittest.TestCase):
             self.assertEqual(full_image[gap_start:gap_start + 16], b"\xff" * 16)
         meta = json.loads((out / "build_info.json").read_text(encoding="utf-8"))
         self.assertEqual(meta["flash_size"], "8MB")
-        self.assertEqual(meta["full_image"], full_name)
+        self.assertEqual(meta["full_image"], full_rel)
 
     def test_missing_fresh_source_rejects_stale_destination(self):
         out = self.root / "out"
+        full_dir = self.root / "full"
         out.mkdir()
+        full_dir.mkdir()
         (self.build_dir / "bootloader.bin").unlink()
         stale_bootloader = out / "GD6-1.2.3-EU868-bootloader.bin"
         stale_bootloader.write_bytes(b"STALE")
+        stale_full = full_dir / "GD6-1.2.3-EU868-full.bin"
+        stale_full.write_bytes(b"STALE")
 
         with self.assertRaises(SystemExit):
             build_regions.collect_artifacts(
-                "test-env", "EU868", "1.2.3", out, False
+                "test-env", "EU868", "1.2.3", out, False, full_dir=full_dir
             )
 
         self.assertFalse((out / "GD6-1.2.3-EU868-full.bin").exists())
+        self.assertFalse(stale_full.exists())
 
     def test_fs_only_does_not_create_full_image(self):
         out = self.root / "out"
+        full_dir = self.root / "full"
 
-        build_regions.collect_artifacts("test-env", "EU868", "1.2.3", out, True)
+        build_regions.collect_artifacts(
+            "test-env", "EU868", "1.2.3", out, True, full_dir=full_dir
+        )
 
         meta = json.loads((out / "build_info.json").read_text(encoding="utf-8"))
         self.assertIsNone(meta["full_image"])
         self.assertEqual(list(out.glob("*-full.bin")), [])
+        self.assertEqual(list(full_dir.glob("*-full.bin")), [])
+
+    def test_regions_share_one_full_image_directory(self):
+        out_root = self.root / "dist"
+        full_dir = out_root / "full"
+
+        for region in ("EU868", "US915"):
+            build_regions.collect_artifacts(
+                "test-env",
+                region,
+                "1.2.3",
+                out_root / region,
+                False,
+                full_dir=full_dir,
+            )
+
+        names = sorted(p.name for p in full_dir.glob("*-full.bin"))
+        self.assertEqual(
+            names,
+            ["GD6-1.2.3-EU868-full.bin", "GD6-1.2.3-US915-full.bin"],
+        )
+        self.assertEqual(list((out_root / "EU868").glob("*-full.bin")), [])
+        self.assertEqual(list((out_root / "US915").glob("*-full.bin")), [])
 
 
 if __name__ == "__main__":

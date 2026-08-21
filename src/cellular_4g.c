@@ -5,6 +5,7 @@
 
 #include "esp_log.h"
 #include "esp_event.h"
+#include "esp_timer.h"
 #include "esp_netif.h"
 #include "esp_netif_ppp.h"
 #include "esp_modem_api.h"
@@ -28,6 +29,11 @@ static const char *TAG = "cell4g";
 #define CELL_STOP_BIT       BIT2
 #define CELL_TASK_EXITED    BIT3
 
+/* A7670G 在 UART 上搜网常要几十秒；USB RNDIS 会等附着，本路径以前立刻 ATD*99#
+ * 并在失败后 RESET，把搜网打断。等 EPS 附着后再拨号，超时则不复位、不拨号。 */
+#define CELL_EPS_WAIT_MS    90000
+#define CELL_EPS_POLL_MS    2000
+
 static struct {
     cell_config_t       config;
     cell_status_t       status;
@@ -41,6 +47,7 @@ static struct {
     esp_event_handler_instance_t got_ip_handler;
     esp_event_handler_instance_t lost_ip_handler;
     bool                cmux_active;   /* true if modem entered CMUX so AT is reachable while PPP runs */
+    bool                hw_reset_pending; /* 下次 bringup 是否打硬件 RESET；搜网超时则为 false */
 } s = {0};
 
 static StaticSemaphore_t s_lifecycle_mutex_storage;
@@ -329,14 +336,18 @@ static esp_err_t register_ip_handlers(void)
  * Collect modem identity / signal in command mode
  * -------------------------------------------------------------------------- */
 
-static cell_reg_state_t parse_creg(const char *line)
+static cell_reg_state_t parse_3gpp_reg(const char *line, const char *tag)
 {
-    /* "+CREG: <n>,<stat>[,...]" -> stat: 0=not, 1=home, 2=searching, 3=denied, 5=roaming */
-    const char *p = strstr(line, "+CREG:");
+    /* "+CREG: <n>,<stat>[,...]" / "+CEREG: <n>,<stat>[,...]"
+     * stat: 0=not, 1=home, 2=searching, 3=denied, 5=roaming */
+    const char *p = strstr(line, tag);
     if (!p) return CELL_REG_UNKNOWN;
-    p = strchr(p, ',');
+    p = strchr(p, ':');
     if (!p) return CELL_REG_UNKNOWN;
-    int stat = atoi(p + 1);
+    p++;
+    while (*p == ' ') p++;
+    const char *comma = strchr(p, ',');
+    int stat = atoi(comma ? comma + 1 : p);
     switch (stat) {
         case 0: return CELL_REG_NOT_REGISTERED;
         case 1: return CELL_REG_HOME;
@@ -345,6 +356,30 @@ static cell_reg_state_t parse_creg(const char *line)
         case 5: return CELL_REG_ROAMING;
         default: return CELL_REG_UNKNOWN;
     }
+}
+
+static bool reg_is_attached(cell_reg_state_t reg)
+{
+    return reg == CELL_REG_HOME || reg == CELL_REG_ROAMING;
+}
+
+static const char *reg_state_log(cell_reg_state_t reg)
+{
+    switch (reg) {
+        case CELL_REG_NOT_REGISTERED: return "not_registered";
+        case CELL_REG_SEARCHING:      return "searching";
+        case CELL_REG_DENIED:         return "denied";
+        case CELL_REG_HOME:           return "home";
+        case CELL_REG_ROAMING:        return "roaming";
+        default:                      return "unknown";
+    }
+}
+
+static bool stop_requested(void)
+{
+    if (!s.running) return true;
+    if (!s.events) return false;
+    return (xEventGroupGetBits(s.events) & CELL_STOP_BIT) != 0;
 }
 
 static void parse_ccid(const char *raw, char *out, size_t out_sz)
@@ -376,10 +411,89 @@ static esp_err_t cell_at_log(const char *cmd, char *out, int timeout_ms)
     return err;
 }
 
-static void collect_modem_info(void)
+/* LTE 看 CEREG；CREG 是电路域，A7670G 上常会一直停在 searching。 */
+static cell_reg_state_t query_eps_reg(void)
 {
     char buf[128];
-    int rssi = 99, ber = 0, act = -1;
+
+    buf[0] = '\0';
+    if (cell_at_log("AT+CEREG?", buf, 3000) == ESP_OK && buf[0]) {
+        cell_reg_state_t reg = parse_3gpp_reg(buf, "+CEREG:");
+        if (reg != CELL_REG_UNKNOWN) return reg;
+    }
+    buf[0] = '\0';
+    if (cell_at_log("AT+CREG?", buf, 3000) == ESP_OK && buf[0])
+        return parse_3gpp_reg(buf, "+CREG:");
+    return CELL_REG_UNKNOWN;
+}
+
+static void poll_network_status(void)
+{
+    int rssi = 99, ber = 0;
+
+    if (esp_modem_get_signal_quality(s.dce, &rssi, &ber) == ESP_OK) {
+        status_lock();
+        s.status.csq_raw  = rssi;
+        s.status.rssi_dbm = csq_to_dbm(rssi);
+        s.status.ber      = ber;
+        status_unlock();
+    }
+
+    cell_reg_state_t reg = query_eps_reg();
+    if (reg != CELL_REG_UNKNOWN) {
+        status_lock();
+        s.status.reg_state = reg;
+        status_unlock();
+    }
+}
+
+static esp_err_t wait_for_eps_registration(void)
+{
+    int64_t deadline = esp_timer_get_time() + (int64_t)CELL_EPS_WAIT_MS * 1000;
+    ESP_LOGI(TAG, "waiting for EPS registration (CEREG), timeout %d ms",
+             CELL_EPS_WAIT_MS);
+
+    while (!stop_requested()) {
+        poll_network_status();
+
+        cell_reg_state_t reg;
+        int csq;
+        status_lock();
+        reg = s.status.reg_state;
+        csq = s.status.csq_raw;
+        status_unlock();
+
+        ESP_LOGI(TAG, "EPS wait: %s csq=%d", reg_state_log(reg), csq);
+
+        if (reg_is_attached(reg)) {
+            ESP_LOGI(TAG, "EPS registered (%s, csq=%d)", reg_state_log(reg), csq);
+            return ESP_OK;
+        }
+        if (reg == CELL_REG_DENIED) {
+            ESP_LOGE(TAG, "EPS registration denied");
+            s.hw_reset_pending = true;
+            return ESP_FAIL;
+        }
+        if (esp_timer_get_time() >= deadline) {
+            ESP_LOGW(TAG, "EPS not registered after %d ms (%s, csq=%d); "
+                     "retry without RESET",
+                     CELL_EPS_WAIT_MS, reg_state_log(reg), csq);
+            s.hw_reset_pending = false;
+            return ESP_ERR_TIMEOUT;
+        }
+
+        EventBits_t bits = xEventGroupWaitBits(
+            s.events, CELL_STOP_BIT, pdFALSE, pdFALSE,
+            pdMS_TO_TICKS(CELL_EPS_POLL_MS));
+        if (bits & CELL_STOP_BIT) return ESP_ERR_INVALID_STATE;
+    }
+    return ESP_ERR_INVALID_STATE;
+}
+
+static void collect_modem_info(bool query_operator)
+{
+    char buf[128];
+    int act = -1;
 
     /* IMEI */
     char imei[24] = {0};
@@ -393,30 +507,26 @@ static void collect_modem_info(void)
         ESP_LOGW(TAG, "AT << get IMEI failed");
     }
 
-    /* Operator name + access tech */
-    char opname[40] = {0};
-    ESP_LOGD(TAG, "AT >> get operator (AT+COPS?)");
-    if (esp_modem_get_operator_name(s.dce, opname, &act) == ESP_OK) {
-        ESP_LOGD(TAG, "AT << operator=%s act=%d", opname, act);
+    /* COPS 在未附着时可能堵到 75s，搜网等待期间不要查。 */
+    if (query_operator) {
+        char opname[40] = {0};
+        ESP_LOGD(TAG, "AT >> get operator (AT+COPS?)");
+        if (esp_modem_get_operator_name(s.dce, opname, &act) == ESP_OK) {
+            ESP_LOGD(TAG, "AT << operator=%s act=%d", opname, act);
+            status_lock();
+            copy_str(s.status.operator_name, sizeof(s.status.operator_name), opname);
+            s.status.access_tech = (cell_access_tech_t)act;
+            status_unlock();
+        } else {
+            ESP_LOGW(TAG, "AT << get operator failed");
+            status_lock();
+            s.status.access_tech = CELL_ACT_UNKNOWN;
+            status_unlock();
+        }
+    } else if (s.status.operator_name[0] == '\0') {
         status_lock();
-        copy_str(s.status.operator_name, sizeof(s.status.operator_name), opname);
-        s.status.access_tech = (cell_access_tech_t)act;
+        s.status.access_tech = CELL_ACT_UNKNOWN;
         status_unlock();
-    } else {
-        ESP_LOGW(TAG, "AT << get operator failed");
-    }
-
-    /* Signal */
-    ESP_LOGD(TAG, "AT >> get signal (AT+CSQ)");
-    if (esp_modem_get_signal_quality(s.dce, &rssi, &ber) == ESP_OK) {
-        ESP_LOGD(TAG, "AT << csq=%d ber=%d", rssi, ber);
-        status_lock();
-        s.status.csq_raw  = rssi;
-        s.status.rssi_dbm = csq_to_dbm(rssi);
-        s.status.ber      = ber;
-        status_unlock();
-    } else {
-        ESP_LOGW(TAG, "AT << get signal failed");
     }
 
     /* ICCID via raw AT -- the command name is vendor-specific:
@@ -439,14 +549,8 @@ static void collect_modem_info(void)
         status_unlock();
     }
 
-    /* Registration state */
-    buf[0] = '\0';
-    if (cell_at_log("AT+CREG?", buf, 3000) == ESP_OK) {
-        cell_reg_state_t reg = parse_creg(buf);
-        status_lock();
-        s.status.reg_state = reg;
-        status_unlock();
-    }
+    /* 信号 + EPS/CS 注册（优先 CEREG） */
+    poll_network_status();
 }
 
 /* --------------------------------------------------------------------------
@@ -455,7 +559,12 @@ static void collect_modem_info(void)
 
 static esp_err_t bringup_modem(void)
 {
-    reset_modem();
+    if (s.hw_reset_pending) {
+        reset_modem();
+        s.hw_reset_pending = false;
+    } else {
+        ESP_LOGI(TAG, "skip HW RESET so ongoing network search is not aborted");
+    }
 
     /* Silence the esp_modem raw UART Tx/Rx dump; the readable AT exchange is
      * already logged explicitly via the "AT >>" / "AT <<" lines below. Keep
@@ -513,9 +622,20 @@ static esp_err_t bringup_modem(void)
     }
     if (sync_err != ESP_OK) {
         status_lock(); s.status.modem_present = false; status_unlock();
+        s.hw_reset_pending = true;
         return ESP_FAIL;
     }
     status_lock(); s.status.modem_present = true; status_unlock();
+
+    /* USB RNDIS 主机通常会发 AT+CFUN=1；本路径以前依赖复位后的默认值。
+     * 部分 A7670G 固件在 UART 上不会自动开射频，CSQ 会一直是 99。 */
+    ESP_LOGI(TAG, "AT+CFUN=1 (full radio)");
+    esp_err_t cfun_err = esp_modem_set_radio_state(s.dce, 1);
+    if (cfun_err != ESP_OK) {
+        ESP_LOGW(TAG, "AT+CFUN=1 failed: %s", esp_err_to_name(cfun_err));
+    } else {
+        vTaskDelay(pdMS_TO_TICKS(2000));
+    }
 
     /* SIM check / PIN. The SIM subsystem initialises *after* the AT interface
      * comes up, so a freshly-booted modem answers AT+CPIN? with
@@ -559,9 +679,16 @@ static esp_err_t bringup_modem(void)
     }
     status_lock(); s.status.sim_state = CELL_SIM_READY; status_unlock();
 
-    /* Collect identity + signal before entering data mode (need command mode for AT). */
-    collect_modem_info();
+    /* 先采身份和信号，不要在搜网阶段打 COPS（超时可达 75s）。 */
+    collect_modem_info(false);
     status_lock(); copy_str(s.status.apn_active, sizeof(s.status.apn_active), s.config.apn); status_unlock();
+
+    esp_err_t wait_err = wait_for_eps_registration();
+    if (wait_err != ESP_OK) {
+        /* 未附着时进入 CMUX/PPP 会打断搜网（G 上表现为 2 分钟 CSQ 仍为 99）。 */
+        return wait_err;
+    }
+    collect_modem_info(true);
 
     /* Try CMUX first: lets us keep PPP up while still issuing AT for periodic
      * signal/registration refresh. If the modem rejects CMUX, fall back to
@@ -581,6 +708,7 @@ static esp_err_t bringup_modem(void)
         ESP_LOGW(TAG, "CMUX not supported (%s); falling back to DATA mode", esp_err_to_name(mode_err));
         if (esp_modem_set_mode(s.dce, ESP_MODEM_MODE_DATA) != ESP_OK) {
             ESP_LOGE(TAG, "set_mode(DATA) failed");
+            s.hw_reset_pending = true;
             return ESP_FAIL;
         }
     }
@@ -651,12 +779,13 @@ static void supervisor_task(void *arg)
             if (bits & CELL_STOP_BIT) goto out;
             if (bits & CELL_LOST_IP_BIT) {
                 ESP_LOGW(TAG, "link down, will reconnect");
+                s.hw_reset_pending = true;
                 break;
             }
             /* Periodic refresh every 30 s — only safe when CMUX is active. */
             if (s.cmux_active && ++refresh_ticks >= 3) {
                 refresh_ticks = 0;
-                collect_modem_info();
+                collect_modem_info(true);
             }
         }
 
@@ -741,6 +870,7 @@ esp_err_t cellular_4g_init(void)
     net_route_mgr_set_priority(s.config.priority == CELL_PRIORITY_PRIMARY ? NET_LINK_4G : NET_LINK_ETH);
 
     s.running = true;
+    s.hw_reset_pending = true;
     BaseType_t ok = xTaskCreatePinnedToCore(supervisor_task, "cell_sup", 6144, NULL, 5, &s.sup_task, tskNO_AFFINITY);
     if (ok != pdPASS) {
         s.running = false;

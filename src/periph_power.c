@@ -9,12 +9,12 @@
 static const char *TAG = "periph_power";
 
 /* 共用电源使能引脚。以 sdkconfig.defaults 的 CONFIG_PERIPH_POWER_EN_GPIO 为真源；
- * 这里的 #ifndef 仅为符号缺失时的编译兜底（默认 GPIO16）。 */
+ * 这里的 #ifndef 仅为符号缺失时的编译兜底（默认 GPIO3）。 */
 #ifndef CONFIG_PERIPH_POWER_EN_GPIO
-#define CONFIG_PERIPH_POWER_EN_GPIO 16
+#define CONFIG_PERIPH_POWER_EN_GPIO 3
 #endif
 
-/* 冷上电时序（与设计 spec 一致）：断电保持 / 上电稳定。 */
+/* 冷上电时序：断电保持 / 上电稳定。 */
 #define PERIPH_POWER_OFF_MS     500
 #define PERIPH_POWER_SETTLE_MS  200
 
@@ -35,17 +35,17 @@ void periph_power_reset(void)
     };
     gpio_config(&io);
 
-    /* 低电平有效：先拉高断电，让 LoRa 前端与 4G 模组彻底掉电。 */
-    ESP_LOGI(TAG, "peripheral power OFF (GPIO%d HIGH), hold %dms",
+    /* 高电平有效：先拉低断电，让 LoRa 前端与 4G 模组彻底掉电。 */
+    ESP_LOGI(TAG, "peripheral power OFF (GPIO%d LOW), hold %dms",
              CONFIG_PERIPH_POWER_EN_GPIO, PERIPH_POWER_OFF_MS);
-    gpio_set_level(CONFIG_PERIPH_POWER_EN_GPIO, 1);
+    gpio_set_level(CONFIG_PERIPH_POWER_EN_GPIO, 0);
     vTaskDelay(pdMS_TO_TICKS(PERIPH_POWER_OFF_MS));
 
-    /* 拉低上电，等电源轨稳定后再返回（之后各芯片自身复位才跑）。 */
-    ESP_LOGI(TAG, "peripheral power ON (GPIO%d LOW), settle %dms",
+    /* 拉高上电，等电源轨稳定后再返回（之后各芯片自身复位才跑）。 */
+    ESP_LOGI(TAG, "peripheral power ON (GPIO%d HIGH), settle %dms",
              CONFIG_PERIPH_POWER_EN_GPIO, PERIPH_POWER_SETTLE_MS);
-    gpio_set_level(CONFIG_PERIPH_POWER_EN_GPIO, 0);
+    gpio_set_level(CONFIG_PERIPH_POWER_EN_GPIO, 1);
     vTaskDelay(pdMS_TO_TICKS(PERIPH_POWER_SETTLE_MS));
 
-    /* 保持 LOW（供电）返回，运行期不再改动该引脚。 */
+    /* 保持 HIGH（供电）返回，运行期不再改动该引脚。 */
 }

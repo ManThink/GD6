@@ -171,6 +171,8 @@ void app_main(void)
     if (factory_reset_init() != ESP_OK) {
         ESP_LOGW(TAG, "factory_reset_init failed; button recovery unavailable");
     }
+    /* 冷上电 LoRa+4G 共用电源轨（GPIO3，高电平有效）。须早于 cellular_4g
+     * 与 SX1302 初始化。运行期不得再切这条轨。 */
     periph_power_reset();
     ESP_ERROR_CHECK(esp_netif_init());
     ESP_ERROR_CHECK(esp_event_loop_create_default());
@@ -203,11 +205,8 @@ void app_main(void)
     }
     
     /* ---- Phase 3: Uplink networks (Ethernet + optional 4G) ---- */
-    /* 先冷上电（power-cycle）LoRa+4G 共用电源轨（GPIO16，低电平有效），再让各模块
-     * 初始化。必须早于 cellular_4g_init() 与 phase 5 的 sx1302_selftest()——二者的
-     * 复位/AT 交互都假设芯片已上电（W5500 在独立电源轨，不受此影响）。
-     * 同步阻塞 ~700ms，安全（紧随其后本就会阻塞最多 10s 等以太网）。 */
-    
+    /* 共用电源轨已在 phase 0 冷上电；此处假设 LoRa/4G 已供电。W5500 在独立电源轨。 */
+
     net_route_mgr_init();
     /* One-shot SNTP: fire on the first uplink IP (eth or ppp). */
     esp_event_handler_register(IP_EVENT, IP_EVENT_ETH_GOT_IP, sntp_kick_once, NULL);

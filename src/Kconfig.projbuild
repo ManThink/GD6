@@ -13,16 +13,16 @@ config CELLULAR_UART_RX_GPIO
         GPIO number for UART RX (modem TX -> ESP32).
 
 config CELLULAR_UART_RTS_GPIO
-    int "UART RTS GPIO"
-    default 19
+    int "UART RTS GPIO (MCU RTS, to modem RTS)"
+    default 16
     help
-        GPIO number for UART RTS (HW flow control).
+        MCU RTS 输出，接 A7670 模组 RTS（模组侧为输入）。A7670 全功能串口是同名相连，不是 V.24 交叉。
 
 config CELLULAR_UART_CTS_GPIO
-    int "UART CTS GPIO"
-    default 20
+    int "UART CTS GPIO (MCU CTS, from modem CTS)"
+    default 8
     help
-        GPIO number for UART CTS (HW flow control).
+        MCU CTS 输入，接 A7670 模组 CTS（模组侧为输出）。A7670 全功能串口是同名相连，不是 V.24 交叉。
 
 config CELLULAR_RESET_GPIO
     int "RESET GPIO"
@@ -31,22 +31,21 @@ config CELLULAR_RESET_GPIO
         GPIO driving the modem hardware RESET pin (active low pulse).
 
 config CELLULAR_UART_BAUDRATE
-    int "Fixed modem UART baud rate"
-    default 115200
+    int "Operating modem UART baud rate"
+    default 921600
     help
-        Fixed modem UART baud rate for this board.
+        硬件流控就绪后的运行波特率。启动阶段固定 115200（模组 autobaud 默认），
+        再 AT+IPR 切到本值，不写 AT&W。不经 REST 暴露。
 
 endmenu
 
 menu "Peripheral Power"
 
 config PERIPH_POWER_EN_GPIO
-    int "LoRa + 4G shared power-enable GPIO (active low)"
-    default 16
+    int "LoRa + 4G shared power-enable GPIO (active high)"
+    default 3
     help
-        GPIO driving the shared active-low power-enable (load switch) for both
-        the SX1302/SX1250 LoRa front-end and the 4G modem. Pulsed once at boot
-        for a cold power-cycle (HIGH=off -> hold -> LOW=on), then held LOW for
-        the rest of runtime. Set to -1 to disable.
+        外设共用电源使能（LoRa 前端 + 4G 模组），高有效：HIGH=供电，LOW=断电。
+        开机拉低断电再拉高上电，之后保持 HIGH。运行期不得再切。设为 -1 禁用。
 
 endmenu

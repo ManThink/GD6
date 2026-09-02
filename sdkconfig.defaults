@@ -33,22 +33,17 @@ CONFIG_ETH_SPI_ETHERNET_W5500=y
 # SNTP: allow primary + 2 backup servers (ethernet_w5500_sntp_sync uses 3)
 CONFIG_LWIP_SNTP_MAX_SERVERS=3
 
-# Board GPIO pin assignments. These were previously only set via menuconfig and
-# lived solely in the per-board sdkconfig, so regenerating that file reset them
-# to their Kconfig defaults. Pin them here so they are the source of truth and
-# survive any sdkconfig regeneration.
+# 板级 GPIO。真源在此，避免只改 menuconfig 后被重新生成冲掉。
 #
-# GPIO16 is now the LoRa+4G shared power-enable (CONFIG_PERIPH_POWER_EN_GPIO,
-# active low, cold power-cycled once at boot by src/periph_power.c). It is no
-# longer the cellular CTS line: the 4G UART runs 2-wire (cellular_4g.c hardcodes
-# cts_io_num=-1), so CONFIG_CELLULAR_UART_CTS_GPIO is set to -1 to free GPIO16
-# unambiguously and kill the old "POWER_EN fell back to GPIO16 / collided with
-# CTS" pin-map hazard.
-CONFIG_CELLULAR_UART_RTS_GPIO=8
-CONFIG_CELLULAR_UART_CTS_GPIO=-1
+# 外设共用电源使能：GPIO3 高有效。GPIO16 收回给 MCU RTS（接模组 RTS 输入）。
+# 4G UART 同名流控（A7670 DCE）：MCU RTS=GPIO16（接模组 RTS），MCU CTS=GPIO8（接模组 CTS）。
+# 运行波特率 921600；启动仍 115200 二线，AT+IPR 后立刻切速，再 AT+IFC。见 ADR-0002。
+CONFIG_CELLULAR_UART_RTS_GPIO=16
+CONFIG_CELLULAR_UART_CTS_GPIO=8
 CONFIG_CELLULAR_RESET_GPIO=42
+CONFIG_CELLULAR_UART_BAUDRATE=921600
 CONFIG_SX1302_PIN_POWER_EN=-1
-CONFIG_PERIPH_POWER_EN_GPIO=16
+CONFIG_PERIPH_POWER_EN_GPIO=3
 
 # DHCP hostname fallback before Soft-AP SSID is applied at runtime.
 # Do not leave the IDF default "espressif" on the wire.

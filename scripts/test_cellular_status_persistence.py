@@ -35,7 +35,7 @@ class CellularStatusPersistenceTest(unittest.TestCase):
         teardown = function_body(self.source, "teardown_modem")
         supervisor = function_body(self.source, "supervisor_task")
 
-        sync_failure_start = bringup.index("if (sync_err != ESP_OK)")
+        sync_failure_start = bringup.index("sync_modem_boot_uart")
         modem_present_start = bringup.index("s.status.modem_present = true", sync_failure_start)
         sync_failure_branch = bringup[sync_failure_start:modem_present_start]
         self.assertIn("s.status.modem_present = false", sync_failure_branch)

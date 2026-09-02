@@ -84,7 +84,7 @@ EXPECTED_CASE_INVENTORY = (
     ("GD6-FUN-WIFI-04", "P1", "周边 Wi-Fi 扫描"),
     ("GD6-FUN-WIFI-05", "P0", "Wi-Fi STA 连接并获取 IP"),
     ("GD6-FUN-WIFI-06", "P0", "错误 STA 凭据下 Soft-AP 保持可用"),
-    ("GD6-FUN-CELL-01", "P0", "4G 模组复位与 115200 UART 启动"),
+    ("GD6-FUN-CELL-01", "P0", "4G 模组复位、硬件流控与 921600 运行波特率"),
     ("GD6-FUN-CELL-02", "P0", "SIM Ready 状态识别"),
     ("GD6-FUN-CELL-03", "P1", "SIM 缺失或 PIN 未解锁状态"),
     ("GD6-FUN-CELL-04", "P0", "APN 配置与 PPP 拨号获取 IP"),

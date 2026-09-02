@@ -49,8 +49,9 @@ The SPI clock runs at 8 MHz and is configurable from 1 to 16 MHz. The SX1302's o
 
 | Signal | GPIO | Description |
 |--------|------|-------------|
-| Shared peripheral power enable | 16 | Shared LoRa + 4G power rail, active low; cold-powered once at startup by `src/periph_power.c` |
-| 4G UART TX / RX | 17 / 18 | Two-wire interface without RTS/CTS |
+| Shared peripheral power enable | 3 | Shared LoRa + 4G power rail, active high; cold-powered once at startup by `src/periph_power.c` |
+| 4G UART TX / RX | 17 / 18 | UART1 |
+| 4G UART MCU RTS / MCU CTS | 16 / 8 | Same-name to modem RTS (input) / modem CTS (output); start at 115200 2-wire, switch to 921600 immediately after AT+IPR, then HW flow control |
 | 4G module reset | 42 | |
 | Status LED | 9 | Active high (`src/status_led.c`) |
 | External watchdog feed | 39 | The watchdog is fed whenever the status LED turns on |
@@ -61,7 +62,7 @@ The SPI clock runs at 8 MHz and is configurable from 1 to 16 MHz. The SX1302's o
 - **LoRa packet forwarding**: Runs the standard Semtech UDP packet forwarder with uplink, downlink, and JiT downlink scheduling; it can also switch to **BasicStation** with the LNS/WSS protocol stack.
 - **Multi-uplink failover** (`src/net_route_mgr.c`): Ethernet, 4G PPP, and WiFi STA links. Ethernet has the highest priority by default; the gateway automatically falls back on failure and switches back after recovery.
 - **W5500 Ethernet**: DHCP and static-IP modes, plus SNTP time synchronization using three sources, including `ntp.aliyun.com`.
-- **4G cellular** (`src/cellular_4g.c`): UART PPP dial-up with a non-blocking background supervisor. SIM, registration, signal, and operator status are queried through AT commands.
+- **4G cellular** (`src/cellular_4g.c`): UART PPP dial-up (start at 115200 2-wire, then hardware flow control and 921600) with a non-blocking background supervisor. SIM, registration, signal, and operator status are queried through AT commands.
 - **WiFi**: Soft-AP configuration fallback, STA uplink, and scanning.
 - **Web management interface + REST API**: Ethernet, WiFi, LoRa, and 4G configuration; real-time status; logs; file system; firmware upgrades; and user management.
 - **MQTT bridge** (`src/mqtt_bridge.c`): Bidirectional UDP-to-MQTT bridge with an independent TLS connection.
@@ -297,7 +298,7 @@ The following options are available in `components/sx1302_hal/Kconfig` through `
 - `SX1302_SPI_HOST` — SPI host number, default 3 = SPI3_HOST
 - `SX1302_PIN_SCLK / MOSI / MISO / CS` — defaults 4 / 6 / 5 / 7
 - `SX1302_PIN_RESET` — reset pin, default 15; -1 disables it
-- `SX1302_PIN_POWER_EN` — enable pin, currently set to -1 because power is controlled through the shared GPIO16 rail
+- `SX1302_PIN_POWER_EN` — enable pin, currently set to -1 because power is controlled through the shared GPIO3 rail
 - `SX1302_SPI_FREQ_HZ` — SPI frequency, 1–16 MHz; default 8 MHz
 
 > The source of truth for board GPIO settings, including 4G, shared power, and W5500, is `sdkconfig.defaults`. PlatformIO regenerates the per-board `sdkconfig.esp32-s3-devkitc-1`; do not edit it manually, and **never delete it to force a refresh**, because menuconfig changes that are not present in defaults will be reset.

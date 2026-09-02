@@ -1,6 +1,7 @@
 #include "cellular_4g.h"
 
 #include <string.h>
+#include <stdio.h>
 #include <stdlib.h>
 
 #include "esp_log.h"
@@ -11,6 +12,7 @@
 #include "esp_modem_api.h"
 #include "esp_modem_config.h"
 #include "driver/gpio.h"
+#include "driver/uart.h"
 #include "sdkconfig.h"
 
 #include "freertos/FreeRTOS.h"
@@ -28,6 +30,11 @@ static const char *TAG = "cell4g";
 #define CELL_LOST_IP_BIT    BIT1
 #define CELL_STOP_BIT       BIT2
 #define CELL_TASK_EXITED    BIT3
+
+/* 模组上电 / autobaud 默认。运行波特率是 CONFIG_CELLULAR_UART_BAUDRATE。 */
+#define CELL_UART_PORT              UART_NUM_1
+#define CELL_UART_BOOT_BAUDRATE     115200
+#define CELL_IFC_HW                 2  /* AT+IFC：2 = RTS/CTS 硬件流控 */
 
 /* A7670G 在 UART 上搜网常要几十秒；USB RNDIS 会等附着，本路径以前立刻 ATD*99#
  * 并在失败后 RESET，把搜网打断。等 EPS 附着后再拨号，超时则不复位、不拨号。 */
@@ -48,6 +55,7 @@ static struct {
     esp_event_handler_instance_t lost_ip_handler;
     bool                cmux_active;   /* true if modem entered CMUX so AT is reachable while PPP runs */
     bool                hw_reset_pending; /* 下次 bringup 是否打硬件 RESET；搜网超时则为 false */
+    int                 uart_baud;     /* 已向模组命令过的波特率；0 = 仍是上电默认 115200 */
 } s = {0};
 
 static StaticSemaphore_t s_lifecycle_mutex_storage;
@@ -554,6 +562,164 @@ static void collect_modem_info(bool query_operator)
 }
 
 /* --------------------------------------------------------------------------
+ * UART 硬件流控与运行波特率爬升（ADR-0002）
+ * -------------------------------------------------------------------------- */
+
+#ifndef UART_HW_FIFO_LEN
+#define UART_HW_FIFO_LEN(uart_nr) UART_FIFO_LEN
+#endif
+
+/* 先把 MCU RTS/CTS 接到 UART，但先不打开 CTS 门控，避免二线 AT 被卡住。 */
+static esp_err_t attach_uart_flow_pins(void)
+{
+    const int rts = CONFIG_CELLULAR_UART_RTS_GPIO;
+    const int cts = CONFIG_CELLULAR_UART_CTS_GPIO;
+    if (rts < 0 || cts < 0) {
+        ESP_LOGE(TAG, "HW flow control requires MCU RTS/CTS GPIOs (got RTS=%d CTS=%d)",
+                 rts, cts);
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    esp_err_t err = uart_set_pin(CELL_UART_PORT,
+                                 CONFIG_CELLULAR_UART_TX_GPIO,
+                                 CONFIG_CELLULAR_UART_RX_GPIO,
+                                 rts, cts);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "uart_set_pin(MCU RTS=%d, MCU CTS=%d): %s",
+                 rts, cts, esp_err_to_name(err));
+        return err;
+    }
+    /* ESP32 CTS 低电平才允许发送。不要上拉：A7670 模组 CTS 为推挽输出，
+     * 上拉会在接线错误或模组未驱动时把 TX 门控死。 */
+    return ESP_OK;
+}
+
+static esp_err_t enable_uart_hw_flow_control(void)
+{
+    esp_err_t err = uart_set_hw_flow_ctrl(CELL_UART_PORT, UART_HW_FLOWCTRL_CTS_RTS,
+                                          UART_HW_FIFO_LEN(CELL_UART_PORT) - 8);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "uart_set_hw_flow_ctrl: %s", esp_err_to_name(err));
+        return err;
+    }
+    ESP_LOGI(TAG, "HW FC on: MCU RTS GPIO%d=%d MCU CTS GPIO%d=%d (CTS 0=allow TX)",
+             CONFIG_CELLULAR_UART_RTS_GPIO,
+             gpio_get_level((gpio_num_t)CONFIG_CELLULAR_UART_RTS_GPIO),
+             CONFIG_CELLULAR_UART_CTS_GPIO,
+             gpio_get_level((gpio_num_t)CONFIG_CELLULAR_UART_CTS_GPIO));
+    return ESP_OK;
+}
+
+static esp_err_t sync_at_baud(int tries, int delay_ms)
+{
+    for (int i = 0; i < tries; i++) {
+        ESP_LOGD(TAG, "AT >> AT (sync, try %d)", i + 1);
+        esp_err_t err = esp_modem_sync(s.dce);
+        if (err == ESP_OK) {
+            ESP_LOGD(TAG, "AT << OK (sync)");
+            return ESP_OK;
+        }
+        ESP_LOGW(TAG, "AT << sync failed (try %d)", i + 1);
+        vTaskDelay(pdMS_TO_TICKS(delay_ms));
+    }
+    return ESP_FAIL;
+}
+
+static int cell_uart_expected_baud(void)
+{
+    return s.uart_baud > 0 ? s.uart_baud : CELL_UART_BOOT_BAUDRATE;
+}
+
+static esp_err_t sync_at_one_baud(int baud, int *current_baud)
+{
+    if (uart_set_baudrate(CELL_UART_PORT, baud) != ESP_OK)
+        return ESP_FAIL;
+    *current_baud = baud;
+    ESP_LOGI(TAG, "AT sync at %d", baud);
+    if (sync_at_baud(5, 200) != ESP_OK)
+        return ESP_FAIL;
+    s.uart_baud = baud;
+    return ESP_OK;
+}
+
+/* 先试上次命令过的波特率；失败再试另一个。每次只短重试，避免 115200 空等 20s。 */
+static esp_err_t sync_modem_boot_uart(int *current_baud)
+{
+    int first = cell_uart_expected_baud();
+    int second = (first == CELL_UART_BOOT_BAUDRATE)
+                 ? CONFIG_CELLULAR_UART_BAUDRATE
+                 : CELL_UART_BOOT_BAUDRATE;
+
+    if (sync_at_one_baud(first, current_baud) == ESP_OK)
+        return ESP_OK;
+    if (second == first || second <= 0)
+        return ESP_FAIL;
+    ESP_LOGW(TAG, "AT sync at %d failed; trying %d", first, second);
+    return sync_at_one_baud(second, current_baud);
+}
+
+static esp_err_t climb_uart_hw_flow_and_baud(int current_baud)
+{
+    /* 先接 RTS/CTS 脚但不门控 TX。A7670 同名相连：MCU RTS→模组 RTS（输入），
+     * MCU CTS←模组 CTS（输出）。 */
+    esp_err_t err = attach_uart_flow_pins();
+    if (err != ESP_OK)
+        return err;
+
+    if (current_baud != CONFIG_CELLULAR_UART_BAUDRATE) {
+        /* A7670 发完 AT+IPR 立刻切速；在旧波特率上等 OK 会把 921600 的
+         * 边沿当成 Rx Break。命令写出后马上改 ESP 波特率。 */
+        char ipr_cmd[24];
+        int n = snprintf(ipr_cmd, sizeof(ipr_cmd), "AT+IPR=%d\r",
+                         CONFIG_CELLULAR_UART_BAUDRATE);
+        if (n < 0 || n >= (int)sizeof(ipr_cmd))
+            return ESP_FAIL;
+        ESP_LOGI(TAG, "AT+IPR=%d (switch ESP baud immediately; do not AT&W)",
+                 CONFIG_CELLULAR_UART_BAUDRATE);
+        /* 切速瞬间会 Rx Break。只压日志，不停 RX、不在 settle 后再 flush——
+         * 否则会把模组在 921600 上返回的 OK 冲掉，同步全部失败。 */
+        esp_log_level_set("uart_terminal", ESP_LOG_ERROR);
+        if (uart_write_bytes(CELL_UART_PORT, ipr_cmd, (size_t)n) < 0) {
+            esp_log_level_set("uart_terminal", ESP_LOG_WARN);
+            ESP_LOGE(TAG, "uart_write_bytes(AT+IPR) failed");
+            return ESP_FAIL;
+        }
+        (void)uart_wait_tx_done(CELL_UART_PORT, pdMS_TO_TICKS(50));
+        s.uart_baud = CONFIG_CELLULAR_UART_BAUDRATE;
+        err = uart_set_baudrate(CELL_UART_PORT, CONFIG_CELLULAR_UART_BAUDRATE);
+        if (err != ESP_OK) {
+            esp_log_level_set("uart_terminal", ESP_LOG_WARN);
+            ESP_LOGE(TAG, "uart_set_baudrate(%d): %s",
+                     CONFIG_CELLULAR_UART_BAUDRATE, esp_err_to_name(err));
+            return err;
+        }
+        vTaskDelay(pdMS_TO_TICKS(50));
+        esp_log_level_set("uart_terminal", ESP_LOG_WARN);
+        if (sync_at_baud(8, 200) != ESP_OK) {
+            ESP_LOGE(TAG, "AT sync after %d baud failed", CONFIG_CELLULAR_UART_BAUDRATE);
+            return ESP_FAIL;
+        }
+        ESP_LOGI(TAG, "AT sync OK at %d", CONFIG_CELLULAR_UART_BAUDRATE);
+    }
+
+    ESP_LOGI(TAG, "AT+IFC=2,2 (HW flow control)");
+    err = esp_modem_set_flow_control(s.dce, CELL_IFC_HW, CELL_IFC_HW);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "AT+IFC=2,2 failed: %s", esp_err_to_name(err));
+        return err;
+    }
+    err = enable_uart_hw_flow_control();
+    if (err != ESP_OK)
+        return err;
+    vTaskDelay(pdMS_TO_TICKS(20));
+    if (sync_at_baud(5, 200) != ESP_OK) {
+        ESP_LOGE(TAG, "AT sync after HW flow control failed");
+        return ESP_FAIL;
+    }
+    return ESP_OK;
+}
+
+/* --------------------------------------------------------------------------
  * Bring-up sequence: power -> esp_modem create -> SIM check -> data mode
  * -------------------------------------------------------------------------- */
 
@@ -562,6 +728,8 @@ static esp_err_t bringup_modem(void)
     if (s.hw_reset_pending) {
         reset_modem();
         s.hw_reset_pending = false;
+        /* RESET 后波特率可能回到 115200，也可能因 IPR 已保存仍是 921600。 */
+        s.uart_baud = 0;
     } else {
         ESP_LOGI(TAG, "skip HW RESET so ongoing network search is not aborted");
     }
@@ -573,15 +741,14 @@ static esp_err_t bringup_modem(void)
     esp_log_level_set("uart-rx", ESP_LOG_WARN);
 
     esp_modem_dte_config_t dte_cfg = ESP_MODEM_DTE_DEFAULT_CONFIG();
-    dte_cfg.uart_config.port_num      = UART_NUM_1;
+    dte_cfg.uart_config.port_num      = CELL_UART_PORT;
     dte_cfg.uart_config.tx_io_num     = CONFIG_CELLULAR_UART_TX_GPIO;
     dte_cfg.uart_config.rx_io_num     = CONFIG_CELLULAR_UART_RX_GPIO;
-    /* TX/RX only -- no hardware flow control. RTS/CTS pins are left unconnected
-     * (-1) so the modem runs 2-wire; the 4G board's RTS/CTS are not wired. */
+    /* 先二线 115200 完成 AT 同步与切速；RTS/CTS 先接线、后开硬件门控。 */
     dte_cfg.uart_config.rts_io_num    = -1;
     dte_cfg.uart_config.cts_io_num    = -1;
     dte_cfg.uart_config.flow_control  = ESP_MODEM_FLOW_CONTROL_NONE;
-    dte_cfg.uart_config.baud_rate     = CONFIG_CELLULAR_UART_BAUDRATE;
+    dte_cfg.uart_config.baud_rate     = cell_uart_expected_baud();
     dte_cfg.uart_config.rx_buffer_size = 4096;
     dte_cfg.uart_config.tx_buffer_size = 512;
     dte_cfg.uart_config.event_queue_size = 30;
@@ -608,24 +775,20 @@ static esp_err_t bringup_modem(void)
     s.ppp_netif = ppp_netif;
     netif_unlock();
 
-    /* Sync (AT echo loop). Retry a few times since modem may still be booting. */
-    esp_err_t sync_err = ESP_FAIL;
-    for (int i = 0; i < 10; i++) {
-        ESP_LOGD(TAG, "AT >> AT (sync, try %d)", i + 1);
-        sync_err = esp_modem_sync(s.dce);
-        if (sync_err == ESP_OK) {
-            ESP_LOGD(TAG, "AT << OK (sync)");
-            break;
-        }
-        ESP_LOGW(TAG, "AT << sync failed (try %d)", i + 1);
-        vTaskDelay(pdMS_TO_TICKS(2000));
-    }
-    if (sync_err != ESP_OK) {
+    /* 先 115200 二线同步；失败再试运行波特率。 */
+    int current_baud = CELL_UART_BOOT_BAUDRATE;
+    if (sync_modem_boot_uart(&current_baud) != ESP_OK) {
         status_lock(); s.status.modem_present = false; status_unlock();
         s.hw_reset_pending = true;
         return ESP_FAIL;
     }
     status_lock(); s.status.modem_present = true; status_unlock();
+
+    if (climb_uart_hw_flow_and_baud(current_baud) != ESP_OK) {
+        /* IFC/IPR 失败：不开硬件流控、不升波特率，只打 GPIO42 RESET 再试。 */
+        s.hw_reset_pending = true;
+        return ESP_FAIL;
+    }
 
     /* USB RNDIS 主机通常会发 AT+CFUN=1；本路径以前依赖复位后的默认值。
      * 部分 A7670G 固件在 UART 上不会自动开射频，CSQ 会一直是 99。 */

@@ -1,4 +1,4 @@
-"""4G 固定波特率的源码契约测试。"""
+"""4G 固定运行波特率与硬件流控的源码契约测试。"""
 
 import json
 from pathlib import Path
@@ -42,13 +42,47 @@ class CellularFixedBaudrateContractTest(unittest.TestCase):
         self.assertIsNotNone(match, "应能定位 cell_config_t 定义")
         self.assertNotIn("baudrate", match.group("body"))
 
-    def test_cellular_driver_uses_only_kconfig_baudrate(self) -> None:
-        source = self.function_body("src/cellular_4g.c", "bringup_modem")
+    def test_cellular_driver_boots_115200_then_climbs_kconfig_baud(self) -> None:
+        source = self.read_source("src/cellular_4g.c")
+        self.assertIn("#define CELL_UART_BOOT_BAUDRATE     115200", source)
+        bringup = self.function_body("src/cellular_4g.c", "bringup_modem")
         self.assertRegex(
-            source,
+            bringup,
             r"dte_cfg\.uart_config\.baud_rate[ \t]*=[ \t]*"
-            r"CONFIG_CELLULAR_UART_BAUDRATE[ \t]*;",
+            r"cell_uart_expected_baud\(\)[ \t]*;",
         )
+        self.assertRegex(
+            bringup,
+            r"dte_cfg\.uart_config\.flow_control[ \t]*=[ \t]*"
+            r"ESP_MODEM_FLOW_CONTROL_NONE[ \t]*;",
+        )
+        climb = self.function_body("src/cellular_4g.c", "climb_uart_hw_flow_and_baud")
+        self.assertIn("esp_modem_set_flow_control(s.dce, CELL_IFC_HW, CELL_IFC_HW)", climb)
+        self.assertIn("uart_write_bytes(CELL_UART_PORT, ipr_cmd", climb)
+        self.assertNotIn("esp_modem_set_baud", climb)
+        self.assertIn("do not AT&W", climb)
+        self.assertNotIn("esp_modem_store_profile", climb)
+        baud = climb.index("uart_write_bytes(CELL_UART_PORT, ipr_cmd")
+        ifc = climb.index("esp_modem_set_flow_control")
+        hwfc = climb.index("enable_uart_hw_flow_control")
+        self.assertLess(baud, ifc, "AT+IPR 必须在 AT+IFC 之前，且仍走二线")
+        self.assertLess(ifc, hwfc, "AT+IFC 必须在打开 UART CTS 门控之前")
+
+    def test_hw_flow_control_uses_mcu_rts_cts_same_name(self) -> None:
+        attach = self.function_body("src/cellular_4g.c", "attach_uart_flow_pins")
+        self.assertIn("CONFIG_CELLULAR_UART_RTS_GPIO", attach)
+        self.assertIn("CONFIG_CELLULAR_UART_CTS_GPIO", attach)
+        self.assertNotIn("gpio_pullup_en", attach)
+        self.assertNotIn("uart_set_hw_flow_ctrl", attach)
+        enable = self.function_body("src/cellular_4g.c", "enable_uart_hw_flow_control")
+        self.assertIn("UART_HW_FLOWCTRL_CTS_RTS", enable)
+        bringup = self.function_body("src/cellular_4g.c", "bringup_modem")
+        climb_fail = bringup[
+            bringup.index("climb_uart_hw_flow_and_baud") : bringup.index(
+                "AT+CFUN=1"
+            )
+        ]
+        self.assertIn("s.hw_reset_pending = true", climb_fail)
 
     def test_legacy_json_baudrate_is_neither_loaded_nor_saved(self) -> None:
         load = self.function_body("src/cellular_4g.c", "cellular_config_load")
@@ -83,7 +117,7 @@ class CellularFixedBaudrateContractTest(unittest.TestCase):
                 self.assertIn(f'"{field}"', get)
             self.assertIn(f'"{field}"', put)
 
-    def test_kconfig_declares_board_fixed_115200_baudrate(self) -> None:
+    def test_kconfig_declares_operating_921600_baudrate(self) -> None:
         source = self.read_source("src/Kconfig.projbuild")
         match = re.search(
             r"config CELLULAR_UART_BAUDRATE\n(?P<body>(?:[ \t]+.*\n)+)",
@@ -91,10 +125,31 @@ class CellularFixedBaudrateContractTest(unittest.TestCase):
         )
         self.assertIsNotNone(match, "应能定位 CELLULAR_UART_BAUDRATE 配置块")
         body = match.group("body")
-        self.assertIn('int "Fixed modem UART baud rate"', body)
-        self.assertRegex(body, r"(?m)^\s*default 115200\s*$")
-        self.assertIn("Fixed modem UART baud rate for this board.", body)
+        self.assertIn('int "Operating modem UART baud rate"', body)
+        self.assertRegex(body, r"(?m)^\s*default 921600\s*$")
+        self.assertIn("115200", body)
         self.assertNotIn("Overridable", body)
+
+    def test_sdkconfig_defaults_pin_new_board_map(self) -> None:
+        source = self.read_source("sdkconfig.defaults")
+        self.assertIn("CONFIG_PERIPH_POWER_EN_GPIO=3", source)
+        self.assertIn("CONFIG_CELLULAR_UART_RTS_GPIO=16", source)
+        self.assertIn("CONFIG_CELLULAR_UART_CTS_GPIO=8", source)
+        self.assertIn("CONFIG_CELLULAR_UART_BAUDRATE=921600", source)
+        self.assertNotIn("CONFIG_PERIPH_POWER_EN_GPIO=16", source)
+        self.assertNotIn("CONFIG_CELLULAR_UART_CTS_GPIO=-1", source)
+
+    def test_periph_power_is_gpio3_active_high(self) -> None:
+        source = self.read_source("src/periph_power.c")
+        self.assertIn("#define CONFIG_PERIPH_POWER_EN_GPIO 3", source)
+        off = source.index("peripheral power OFF")
+        on = source.index("peripheral power ON")
+        self.assertLess(off, on)
+        self.assertIn("gpio_set_level(CONFIG_PERIPH_POWER_EN_GPIO, 0)", source[off:on])
+        self.assertIn("gpio_set_level(CONFIG_PERIPH_POWER_EN_GPIO, 1)", source[on:])
+        header = self.read_source("src/periph_power.h")
+        self.assertIn("高电平有效", header)
+        self.assertNotIn("低电平有效", header)
 
     def test_embedded_cellular_config_omits_baudrate(self) -> None:
         config = json.loads(self.read_source("data/cellular_config.json"))

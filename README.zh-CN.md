@@ -49,8 +49,9 @@ SPI 时钟 8 MHz（1–16 MHz 可配）。SX1302 自身的 POWER_EN 已禁用，
 
 | 信号 | GPIO | 说明 |
 |------|------|------|
-| 外设共用电源使能 | 16 | LoRa + 4G 共用电源轨，低电平有效，开机由 `src/periph_power.c` 冷上电一次 |
-| 4G UART TX / RX | 17 / 18 | 2 线（无 RTS/CTS） |
+| 外设共用电源使能 | 3 | LoRa + 4G 共用电源轨，高电平有效，开机由 `src/periph_power.c` 冷上电一次 |
+| 4G UART TX / RX | 17 / 18 | UART1 |
+| 4G UART MCU RTS / MCU CTS | 16 / 8 | 同名接模组 RTS（输入）/ 模组 CTS（输出）；启动 115200 二线，AT+IPR 后立刻切到 921600 再开硬件流控 |
 | 4G 模组复位 | 42 | |
 | 状态指示灯 | 9 | 高电平点亮（`src/status_led.c`） |
 | 外部看门狗踢狗 | 39 | 状态灯点亮即喂狗 |
@@ -61,7 +62,7 @@ SPI 时钟 8 MHz（1–16 MHz 可配）。SX1302 自身的 POWER_EN 已禁用，
 - **LoRa 数据包转发**：运行 Semtech 标准 packet forwarder（UDP），支持上/下行与 JiT 下行调度；亦可切换为 **BasicStation**（LNS/WSS 协议栈）
 - **多上行链路主备切换**（`src/net_route_mgr.c`）：以太网 / 4G PPP / WiFi STA 三链路，默认以太网优先，链路故障自动 fallback、恢复后切回
 - **W5500 以太网**：DHCP / 静态 IP 双模式，SNTP 时间同步（ntp.aliyun.com 等 3 源）
-- **蜂窝 4G**（`src/cellular_4g.c`）：UART PPP 拨号，非阻塞后台 supervisor，SIM/注册/信号/运营商状态经 AT 命令查询
+- **蜂窝 4G**（`src/cellular_4g.c`）：UART PPP 拨号（启动 115200 二线，协商硬件流控后升到 921600），非阻塞后台 supervisor，SIM/注册/信号/运营商状态经 AT 命令查询
 - **WiFi**：Soft-AP 配置回退网络 + STA 上行 + 扫描
 - **Web 管理界面 + REST API**：以太网/WiFi/LoRa/4G 配置、实时状态、日志、文件系统、固件升级、用户管理
 - **MQTT 桥接**（`src/mqtt_bridge.c`）：UDP↔MQTT 上下行桥，独立 TLS 连接
@@ -296,7 +297,7 @@ Soft-AP SSID 正常情况下由 `/spiffs/global_conf.json` 中的 `gateway_conf.
 - `SX1302_SPI_HOST` — SPI 主机号（默认 3 = SPI3_HOST）
 - `SX1302_PIN_SCLK / MOSI / MISO / CS` — 默认 4 / 6 / 5 / 7
 - `SX1302_PIN_RESET` — 复位引脚（默认 15，-1 禁用）
-- `SX1302_PIN_POWER_EN` — 使能引脚（当前置 -1；供电改由共用电源轨 GPIO16）
+- `SX1302_PIN_POWER_EN` — 使能引脚（当前置 -1；供电改由共用电源轨 GPIO3）
 - `SX1302_SPI_FREQ_HZ` — SPI 频率（1–16 MHz，默认 8 MHz）
 
 > 板级 GPIO（4G / 共用电源 / W5500 等）的真源在 `sdkconfig.defaults`；每板 `sdkconfig.esp32-s3-devkitc-1` 由 PlatformIO 重新生成，不要手改，也**切勿删除它来强制刷新**（不在 defaults 里的 menuconfig 改动会被重置）。

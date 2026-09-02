@@ -355,12 +355,12 @@ MODULES: tuple[ModuleSpec, ...] = (
         cases=(
             TestCase(
                 case_id="GD6-FUN-CELL-01", module_code="CELL", module_title="4G 蜂窝",
-                title="4G 模组复位与 115200 UART 启动", priority="P0",
-                objective="验证 4G 模组按固定 115200 波特率完成复位和 AT 通信。",
-                preconditions=("支持的 4G 模组已正确接线并供电。",),
-                test_data=("固定 UART 波特率 115200",),
-                steps=(TestStep("冷启动设备并采集 4G 初始化串口日志。", "日志显示模组硬件复位完成且 UART 固定以 115200 启动。"),
-                       TestStep("等待驱动发送基础 AT 探测。", "在限定重试次数内收到 OK，状态接口显示模组已响应。")),
+                title="4G 模组复位、硬件流控与 921600 运行波特率", priority="P0",
+                objective="验证 4G UART 先以 115200 二线同步，AT+IPR 切到 921600 后再 AT+IFC=2,2 并打开硬件流控。",
+                preconditions=("支持的 4G 模组已按 A7670 同名流控接线并供电。",),
+                test_data=("启动 115200，运行 921600，MCU RTS=GPIO16，MCU CTS=GPIO8",),
+                steps=(TestStep("冷启动设备并采集 4G 初始化串口日志。", "日志显示 AT 同步发生在 115200，随后 AT+IPR=921600（旧波特率超时可接受），再 AT+IFC=2,2 成功。"),
+                       TestStep("IFC 失败时观察重试。", "只打 GPIO42 RESET，不开硬件流控，不动外设共用电源使能。")),
                 evidence="保存主串口日志和 4G UART 逻辑分析仪记录。",
             ),
             TestCase(

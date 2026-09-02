@@ -13,7 +13,7 @@ npm.cmd --prefix frontend run test:e2e
 
 开发预览可运行 `npm.cmd --prefix frontend run dev -- --host 127.0.0.1 --port 4173`，然后访问 `http://127.0.0.1:4173`。Playwright 的 API fixture 只拦截测试中的 `/api/` 请求，生产代码没有 mock 分支。
 
-4G UART 波特率由固件 Kconfig 固定为 115200，不属于 REST 或控制台配置项。
+4G UART 运行波特率由固件 Kconfig 固定为 921600（启动阶段先 115200 再爬升），不属于 REST 或控制台配置项。
 
 ## 页面路由
 

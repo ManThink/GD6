@@ -13,7 +13,7 @@ npm.cmd --prefix frontend run test:e2e
 
 For a development preview, run `npm.cmd --prefix frontend run dev -- --host 127.0.0.1 --port 4173`, then open `http://127.0.0.1:4173`. The Playwright API fixture intercepts `/api/` requests only during tests; production code has no mock branch.
 
-The 4G UART baud rate is fixed at 115200 by the firmware Kconfig and is not configurable through REST or the console.
+The 4G UART operating baud rate is fixed at 921600 by the firmware Kconfig (bring-up starts at 115200, then climbs). It is not configurable through REST or the console.
 
 ## Page Routes
 

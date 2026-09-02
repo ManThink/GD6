@@ -71,7 +71,7 @@ class CellularEpsRegistrationTest(unittest.TestCase):
         self.assertIn("s.hw_reset_pending = false", wait[timeout - 200 : timeout])
 
         sync_fail = bringup[
-            bringup.index("if (sync_err != ESP_OK)") : bringup.index(
+            bringup.index("sync_modem_boot_uart") : bringup.index(
                 "s.status.modem_present = true"
             )
         ]

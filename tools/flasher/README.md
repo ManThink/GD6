@@ -87,8 +87,10 @@ docker compose up -d             # 构建并启动 flasher + Caddy
 4. **（可选）烧录后写入 GatewayID**：两种烧录模式均保留原有 GatewayID 流程。勾选「烧录后
    写入 GatewayID」，填写 16 位 hex EUI 与设备
    Web 登录密码（出厂默认 `wifi!0804`）。烧录并复位后，工具在 **115200** 下自动发送
-   `auth` / `set gw`（与固件 `debug_cli` 协议一致）。需设备固件已含 debug 串口 CLI；建议
-   同时烧录含 `global_conf.json` 的文件系统分区。
+   `auth` / `set gw`（与固件 `debug_cli` 协议一致）。经 H1/UART0（GD6-Downloader）时，
+   打开串口后会先释放 DTR 并脉冲 RTS，避免 USB-UART 自动复位把芯片留在下载模式；
+   ESP32-S3 原生 USB-Serial-JTAG（VID `0x303A`）跳过该脉冲，以免 CDC 重新枚举。
+   需设备固件已含 debug 串口 CLI；建议同时烧录含 `global_conf.json` 的文件系统分区。
 5. 烧录后可切到「串口监视器」标签查看设备输出，回车发送指令。
 
 ### GD6 外部看门狗
@@ -155,7 +157,7 @@ docker compose up -d             # 构建并启动 flasher + Caddy
 ## 测试
 
 ```powershell
-node --test tools/flasher/test_flash_plan.mjs tools/flasher/test_full_image_selection.mjs tools/flasher/test_full_mode_integration.mjs tools/flasher/test_image_types.mjs tools/flasher/test_reset.mjs tools/flasher/test_app_reset_integration.mjs tools/flasher/test_tpl5010_feed.mjs tools/flasher/test_app_watchdog_integration.mjs
+node --test tools/flasher/test_flash_plan.mjs tools/flasher/test_full_image_selection.mjs tools/flasher/test_full_mode_integration.mjs tools/flasher/test_image_types.mjs tools/flasher/test_reset.mjs tools/flasher/test_app_reset_integration.mjs tools/flasher/test_tpl5010_feed.mjs tools/flasher/test_app_watchdog_integration.mjs tools/flasher/test_gateway_id_uart0.mjs
 node --check tools/flasher/app.js
 node --check tools/flasher/admin.js
 node --check tools/flasher/flash-plan.mjs

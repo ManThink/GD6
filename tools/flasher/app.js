@@ -713,6 +713,40 @@ async function ensurePortClosed(){
   }catch(e){}
 }
 
+function isEspUsbSerialJtag(port){
+  const info = port?.getInfo?.() || {};
+  return Number(info.usbVendorId) === 0x303A;
+}
+
+/**
+ * UART0 USB-UART（GD6-Downloader / H1）打开串口时常置位 DTR，并可能对 RTS 产生毛刺。
+ * 复位释放时若 DTR 仍为 true，IO0 被采样为低，芯片停在 ROM 下载模式，debug CLI 不会出现。
+ * 原生 USB-Serial-JTAG（VID 0x303A）没有这套自动复位电路，再拉 RTS 会让 USB 重新枚举，必须跳过。
+ */
+async function ensureAppModeAfterOpen(port){
+  if(!port || isEspUsbSerialJtag(port) || typeof port.setSignals !== 'function') return;
+  await port.setSignals({ dataTerminalReady: false, requestToSend: true });
+  await sleep(100);
+  await port.setSignals({ dataTerminalReady: false, requestToSend: false });
+}
+
+/* CLI 回复可能与 ESP_LOG 粘在同一行（UART0 上常见 "OK authI (1234) tag: ..."）。 */
+function isCliReadyLine(ln){
+  return /debug CLI ready/i.test(ln);
+}
+function isCliErrLine(ln){
+  return /ERR /.test(ln);
+}
+function isOkAuthLine(ln){
+  return /OK auth/.test(ln);
+}
+function isOkGwLine(ln){
+  return /OK gw=/.test(ln);
+}
+function isOkSetGwLine(ln){
+  return /OK set gw=/.test(ln);
+}
+
 /**
  * 烧录 hard_reset 后：115200 打开串口 → 等 CLI → auth → set gw。
  * 协议与固件 src/debug_cli.c 一致。
@@ -736,6 +770,11 @@ async function writeGatewayIdAfterFlash(){
   let buf='';
   try{
     await portRef.open({ baudRate: GW_CLI_BAUD });
+    try{
+      await ensureAppModeAfterOpen(portRef);
+    }catch(e){
+      logLine('UART0 run-mode reset skipped: '+(e.message||e),'warn');
+    }
     reader=portRef.readable.getReader();
     writer=portRef.writable.getWriter();
 
@@ -771,14 +810,10 @@ async function writeGatewayIdAfterFlash(){
       throw new Error(label||t('msg_gw_timeout'));
     };
 
-    /* 等 CLI 就绪（或任意启动日志后主动探测 get gw） */
+    /* 只认 "debug CLI ready"。/debug_cli/ 会误匹配 "USJ driver installed" 并过早发 auth。 */
     let ready=false;
     try{
-      await waitMatch(
-        ln=>/debug CLI ready/i.test(ln) || /debug_cli/i.test(ln),
-        GW_BOOT_WAIT_MS,
-        t('msg_gw_timeout')
-      );
+      await waitMatch(isCliReadyLine, GW_BOOT_WAIT_MS, t('msg_gw_timeout'));
       ready=true;
     }catch(e){
       /* 未匹配到 banner：仍尝试发命令（部分构建日志被过滤） */
@@ -787,7 +822,7 @@ async function writeGatewayIdAfterFlash(){
     if(!ready){
       await sendLine('get gw');
       try{
-        await waitMatch(ln=>/^OK gw=/.test(ln) || /^ERR /.test(ln), GW_CMD_TIMEOUT_MS);
+        await waitMatch(ln=>isOkGwLine(ln) || isCliErrLine(ln), GW_CMD_TIMEOUT_MS);
       }catch(e){
         throw new Error(t('msg_gw_timeout'));
       }
@@ -796,20 +831,20 @@ async function writeGatewayIdAfterFlash(){
     logLine(t('msg_gw_auth'),'cmd');
     await sendLine('auth '+pass);
     const authLine=await waitMatch(
-      ln=>/^OK auth\b/.test(ln) || /^ERR /.test(ln),
+      ln=>isOkAuthLine(ln) || isCliErrLine(ln),
       GW_CMD_TIMEOUT_MS
     );
-    if(!/^OK auth\b/.test(authLine)){
+    if(!isOkAuthLine(authLine) || isCliErrLine(authLine)){
       throw new Error(authLine||t('msg_gw_fail'));
     }
 
     logLine(t('msg_gw_set'),'cmd');
     await sendLine('set gw '+gw);
     const setLine=await waitMatch(
-      ln=>/^OK set gw=/.test(ln) || /^ERR /.test(ln),
+      ln=>isOkSetGwLine(ln) || isCliErrLine(ln),
       GW_CMD_TIMEOUT_MS
     );
-    if(!/^OK set gw=/.test(setLine)){
+    if(!isOkSetGwLine(setLine) || isCliErrLine(setLine)){
       throw new Error(setLine||t('msg_gw_fail'));
     }
     logLine(t('msg_gw_ok'),'ok');

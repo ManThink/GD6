@@ -118,19 +118,30 @@ static int console_read_byte(uint8_t *out, TickType_t ticks)
 static void console_write(const char *s, size_t len)
 {
     if (!s || len == 0) return;
-    if (s_usj_ok) {
-        usb_serial_jtag_write_bytes(s, len, pdMS_TO_TICKS(200));
-        usb_serial_jtag_wait_tx_done(pdMS_TO_TICKS(200));
-    }
+    /* UART 必须先写，且不能在 USJ 上 wait_tx_done：USB 未连接时 wait 会空等最多 200ms，
+     * 期间其它任务的 ESP_LOG 插进同一条 UART，宿主看到 "OK authI (xxxx) phy_init"。 */
     if (s_uart_ok) {
         uart_write_bytes(CONSOLE_UART, s, len);
+    }
+    if (s_usj_ok) {
+        usb_serial_jtag_write_bytes(s, len, pdMS_TO_TICKS(200));
     }
 }
 
 static void reply(const char *msg)
 {
-    console_write(msg, strlen(msg));
-    console_write("\r\n", 2);
+    if (!msg) return;
+    size_t n = strlen(msg);
+    char line[96];
+    if (n > sizeof(line) - 3) {
+        console_write(msg, n);
+        console_write("\r\n", 2);
+        return;
+    }
+    memcpy(line, msg, n);
+    line[n] = '\r';
+    line[n + 1] = '\n';
+    console_write(line, n + 2);
 }
 
 /* 去掉首尾空白（含 \r\n）。原地修改。 */

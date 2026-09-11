@@ -15,6 +15,7 @@
 #include "esp_netif.h"
 #include "esp_wifi.h"
 #include "esp_mac.h"
+#include "esp_timer.h"
 #include "lwip/ip_addr.h"
 
 #include "parson.h"
@@ -32,6 +33,12 @@ static esp_netif_t        *s_sta_netif      = NULL;
 static volatile bool       s_sta_connected  = false;
 static volatile bool       s_sta_enabled    = false;
 static volatile bool       s_wifi_enabled   = true;
+/* connect() 起到 DISCONNECTED：这段时间驱动禁止扫描。 */
+static volatile bool       s_sta_busy       = false;
+/* 扫描期间禁止 STA 自动重连，避免驱动一边关联一边拒扫。 */
+static volatile bool       s_sta_paused_for_scan = false;
+static esp_timer_handle_t  s_sta_reconnect_timer = NULL;
+static uint8_t             s_sta_fail_streak = 0;
 static SemaphoreHandle_t   s_apply_mtx      = NULL;
 static volatile bool       s_defer_task_running = false;
 static volatile bool       s_defer_valid    = false;
@@ -47,6 +54,89 @@ static wifi_desired_state_t s_defer_state;
 #define WIFI_AP_IP                   "192.168.4.1"
 #define WIFI_AP_NETMASK              "255.255.255.0"
 #define WIFI_AP_GATEWAY              "192.168.4.1"
+
+/* APSTA 共用一根射频。断开后立刻 connect 会扫信道，把 Soft-AP 饿死。
+ * 退避让射频在重试间隙停在 Soft-AP 信道上。STA 是备份上行，不必抢着连。 */
+#define STA_BACKOFF_MIN_MS           2000
+#define STA_BACKOFF_MAX_MS           30000
+
+static bool sta_should_connect(void)
+{
+    return s_sta_enabled && s_wifi_enabled && !s_sta_paused_for_scan;
+}
+
+static esp_err_t sta_request_connect(void)
+{
+    if (!sta_should_connect()) {
+        return ESP_OK;
+    }
+    /* 已在关联中时不要因第二次 connect 失败把 busy 清掉。 */
+    bool already_busy = s_sta_busy || s_sta_connected;
+    s_sta_busy = true;
+    esp_err_t err = esp_wifi_connect();
+    if (err != ESP_OK) {
+        if (!already_busy) {
+            s_sta_busy = false;
+        }
+        ESP_LOGE(TAG, "STA connect: %s", esp_err_to_name(err));
+        return err;
+    }
+    ESP_LOGI(TAG, "WiFi STA connecting");
+    return ESP_OK;
+}
+
+static void sta_cancel_reconnect_timer(void)
+{
+    if (s_sta_reconnect_timer) {
+        esp_timer_stop(s_sta_reconnect_timer);
+    }
+}
+
+static void sta_reset_reconnect_backoff(void)
+{
+    s_sta_fail_streak = 0;
+    sta_cancel_reconnect_timer();
+}
+
+static uint32_t sta_reconnect_delay_ms(uint8_t streak)
+{
+    uint32_t exp = (streak > 0) ? (uint32_t)(streak - 1) : 0;
+    if (exp > 4) exp = 4;
+    uint32_t ms = STA_BACKOFF_MIN_MS << exp;
+    if (ms > STA_BACKOFF_MAX_MS) ms = STA_BACKOFF_MAX_MS;
+    return ms;
+}
+
+static void sta_reconnect_timer_cb(void *arg)
+{
+    (void)arg;
+    if (!sta_should_connect()) {
+        return;
+    }
+    ESP_LOGI(TAG, "STA reconnect after backoff");
+    (void)sta_request_connect();
+}
+
+static void sta_schedule_reconnect(void)
+{
+    if (!sta_should_connect()) {
+        sta_cancel_reconnect_timer();
+        return;
+    }
+    if (s_sta_fail_streak < 255) {
+        s_sta_fail_streak++;
+    }
+    uint32_t delay_ms = sta_reconnect_delay_ms(s_sta_fail_streak);
+    sta_cancel_reconnect_timer();
+    if (!s_sta_reconnect_timer ||
+        esp_timer_start_once(s_sta_reconnect_timer, (uint64_t)delay_ms * 1000ULL) != ESP_OK) {
+        ESP_LOGW(TAG, "STA disconnected; reconnect now (timer unavailable)");
+        (void)sta_request_connect();
+        return;
+    }
+    ESP_LOGW(TAG, "STA disconnected; reconnect in %u ms (fail %u)",
+             (unsigned)delay_ms, (unsigned)s_sta_fail_streak);
+}
 
 /* ---- event handler ---- */
 static void wifi_event_cb(void *arg, esp_event_base_t base, int32_t id, void *data)
@@ -74,19 +164,23 @@ static void wifi_event_cb(void *arg, esp_event_base_t base, int32_t id, void *da
     }
     case WIFI_EVENT_STA_START:
         ESP_LOGI(TAG, "STA start");
-        if (s_sta_enabled && s_wifi_enabled) {
-            esp_wifi_connect();
-        }
+        (void)sta_request_connect();
         break;
     case WIFI_EVENT_STA_CONNECTED:
         ESP_LOGI(TAG, "STA connected to AP");
+        sta_reset_reconnect_backoff();
         break;
     case WIFI_EVENT_STA_DISCONNECTED:
         s_sta_connected = false;
-        if (s_sta_enabled && s_wifi_enabled) {
-            ESP_LOGW(TAG, "STA disconnected; reconnecting");
-            esp_wifi_connect();
+        s_sta_busy = false;
+        if (s_sta_paused_for_scan) {
+            ESP_LOGI(TAG, "STA paused for scan");
+            break;
+        }
+        if (sta_should_connect()) {
+            sta_schedule_reconnect();
         } else {
+            sta_cancel_reconnect_timer();
             ESP_LOGI(TAG, "STA disconnected (disabled)");
         }
         break;
@@ -168,27 +262,17 @@ static void apply_unlock(void)
     }
 }
 
-static void sta_connect_if_enabled(void)
-{
-    if (!s_sta_enabled || !s_wifi_enabled) {
-        return;
-    }
-    esp_err_t err = esp_wifi_connect();
-    if (err != ESP_OK) {
-        ESP_LOGE(TAG, "STA connect: %s", esp_err_to_name(err));
-        return;
-    }
-    ESP_LOGI(TAG, "WiFi STA connecting");
-}
-
 static void apply_from_state(const wifi_desired_state_t *st, wifi_apply_kind_t kind)
 {
     char ssid[33] = {0};
     generate_ap_ssid(ssid, sizeof(ssid));
+    /* 用户改期望态时立刻执行，不要被上一轮失败退避拖住。 */
+    sta_reset_reconnect_backoff();
 
     if (kind == WIFI_PLAN_RF_OFF_DEFER) {
         s_wifi_enabled = false;
         s_sta_enabled = false;
+        s_sta_busy = false;
         if (s_initialized) {
             esp_wifi_stop();
             s_sta_connected = false;
@@ -199,6 +283,7 @@ static void apply_from_state(const wifi_desired_state_t *st, wifi_apply_kind_t k
     if (kind == WIFI_PLAN_STA_NOW) {
         s_sta_connected = false;
         s_sta_enabled = false;
+        s_sta_busy = false;
         if (s_initialized) {
             esp_wifi_disconnect();
         }
@@ -229,9 +314,7 @@ static void apply_from_state(const wifi_desired_state_t *st, wifi_apply_kind_t k
                 ESP_LOGE(TAG, "STA start: %s", esp_err_to_name(err));
                 return;
             }
-            err = esp_wifi_connect();
-            if (err != ESP_OK) {
-                ESP_LOGE(TAG, "STA connect: %s", esp_err_to_name(err));
+            if (sta_request_connect() != ESP_OK) {
                 return;
             }
             ESP_LOGI(TAG, "STA apply SSID=%s", st->sta_ssid);
@@ -244,6 +327,7 @@ static void apply_from_state(const wifi_desired_state_t *st, wifi_apply_kind_t k
     /* RF_ON_NOW / SOFTAP_DEFER：按完整期望态装 Soft-AP 与 STA */
     if (kind == WIFI_PLAN_SOFTAP_DEFER && s_initialized && s_wifi_enabled) {
         s_sta_enabled = false;
+        s_sta_busy = false;
         esp_wifi_stop();
         s_sta_connected = false;
     }
@@ -291,7 +375,7 @@ static void apply_from_state(const wifi_desired_state_t *st, wifi_apply_kind_t k
             s_wifi_enabled = false;
             return;
         }
-        sta_connect_if_enabled();
+        (void)sta_request_connect();
     }
 }
 
@@ -312,6 +396,19 @@ esp_err_t wifi_ap_init(void)
             vEventGroupDelete(s_ap_event_grp);
             s_ap_event_grp = NULL;
             return ESP_ERR_NO_MEM;
+        }
+    }
+    if (!s_sta_reconnect_timer) {
+        const esp_timer_create_args_t timer_args = {
+            .callback = &sta_reconnect_timer_cb,
+            .name = "sta_reconn",
+        };
+        err = esp_timer_create(&timer_args, &s_sta_reconnect_timer);
+        if (err != ESP_OK) {
+            ESP_LOGE(TAG, "STA reconnect timer: %s", esp_err_to_name(err));
+            vEventGroupDelete(s_ap_event_grp);
+            s_ap_event_grp = NULL;
+            return err;
         }
     }
 
@@ -375,6 +472,11 @@ esp_err_t wifi_ap_init(void)
     return ESP_OK;
 
 fail:
+    if (s_sta_reconnect_timer) {
+        esp_timer_stop(s_sta_reconnect_timer);
+        esp_timer_delete(s_sta_reconnect_timer);
+        s_sta_reconnect_timer = NULL;
+    }
     if (s_ap_netif) {
         esp_netif_destroy(s_ap_netif);
         s_ap_netif = NULL;
@@ -394,6 +496,11 @@ esp_err_t wifi_ap_deinit(void)
 {
     if (!s_initialized) return ESP_OK;
 
+    sta_reset_reconnect_backoff();
+    if (s_sta_reconnect_timer) {
+        esp_timer_delete(s_sta_reconnect_timer);
+        s_sta_reconnect_timer = NULL;
+    }
     esp_wifi_stop();
     esp_wifi_deinit();
     esp_event_handler_unregister(WIFI_EVENT, ESP_EVENT_ANY_ID, &wifi_event_cb);
@@ -409,6 +516,8 @@ esp_err_t wifi_ap_deinit(void)
     }
     s_sta_connected = false;
     s_sta_enabled = false;
+    s_sta_busy = false;
+    s_sta_paused_for_scan = false;
     if (s_ap_event_grp) {
         vEventGroupDelete(s_ap_event_grp);
         s_ap_event_grp = NULL;
@@ -486,25 +595,71 @@ bool wifi_sta_get_info(char *ssid, size_t ssid_len, char *ip, size_t ip_len, int
     return true;
 }
 
+static void sta_pause_for_scan(void)
+{
+    s_sta_paused_for_scan = true;
+    sta_cancel_reconnect_timer();
+    if (!s_initialized || !s_wifi_enabled) {
+        return;
+    }
+    /* 先打断正在进行的关联，否则 scan_start 会报 STA is connecting。 */
+    bool wait_idle = s_sta_busy || s_sta_connected;
+    (void)esp_wifi_disconnect();
+    if (!wait_idle) {
+        return;
+    }
+    TickType_t start = xTaskGetTickCount();
+    while ((s_sta_busy || s_sta_connected) &&
+           (xTaskGetTickCount() - start) < pdMS_TO_TICKS(1500)) {
+        vTaskDelay(pdMS_TO_TICKS(20));
+    }
+    vTaskDelay(pdMS_TO_TICKS(50));
+}
+
+static void sta_resume_after_scan(void)
+{
+    s_sta_paused_for_scan = false;
+    sta_reset_reconnect_backoff();
+    (void)sta_request_connect();
+}
+
 esp_err_t wifi_scan(wifi_scan_entry_t *out, uint16_t *count, uint16_t max)
 {
     if (count) *count = 0;
     if (!out || !count || max == 0) return ESP_ERR_INVALID_ARG;
 
-    wifi_scan_config_t sc = {0};   /* scan all */
-    esp_err_t e = esp_wifi_scan_start(&sc, true);  /* blocking */
-    if (e != ESP_OK) return e;
+    apply_lock();
+    sta_pause_for_scan();
+
+    wifi_scan_config_t sc = {0};
+    esp_err_t e = ESP_FAIL;
+    for (int attempt = 0; attempt < 3; ++attempt) {
+        e = esp_wifi_scan_start(&sc, true);
+        if (e != ESP_ERR_WIFI_STATE) {
+            break;
+        }
+        ESP_LOGW(TAG, "scan blocked (STA connecting); retry %d", attempt + 1);
+        (void)esp_wifi_disconnect();
+        vTaskDelay(pdMS_TO_TICKS(100 * (attempt + 1)));
+    }
+    if (e != ESP_OK) {
+        goto out;
+    }
 
     uint16_t num = 0;
     esp_wifi_scan_get_ap_num(&num);
     if (num > max) num = max;
     if (num == 0) {
         esp_wifi_clear_ap_list();
-        return ESP_OK;
+        goto out;
     }
 
     wifi_ap_record_t *recs = calloc(num, sizeof(wifi_ap_record_t));
-    if (!recs) return ESP_ERR_NO_MEM;
+    if (!recs) {
+        esp_wifi_clear_ap_list();
+        e = ESP_ERR_NO_MEM;
+        goto out;
+    }
 
     uint16_t got = num;
     e = esp_wifi_scan_get_ap_records(&got, recs);
@@ -519,6 +674,10 @@ esp_err_t wifi_scan(wifi_scan_entry_t *out, uint16_t *count, uint16_t max)
         *count = (got < max) ? got : max;
     }
     free(recs);
+
+out:
+    sta_resume_after_scan();
+    apply_unlock();
     return e;
 }
 

@@ -34,7 +34,7 @@ typedef struct {
     uint8_t channel;
     int     authmode;
 } wifi_scan_entry_t;
-/** Blocking scan of nearby APs. Fills up to `max` entries into `out`, sets *count. */
+/** 阻塞扫描附近 AP。扫描期间暂停 STA 关联，结束后再按 STA 启用恢复。 */
 esp_err_t wifi_scan(wifi_scan_entry_t *out, uint16_t *count, uint16_t max);
 
 #ifdef __cplusplus

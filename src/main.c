@@ -37,7 +37,7 @@
 static const char *TAG = "main";
 
 /* 启动等待网络的超时；同时作为运行期断网容忍阈值。单位：秒。 */
-#define NET_WAIT_TIMEOUT_S 300
+#define NET_WAIT_TIMEOUT_S 1800
 
 static esp_err_t mount_spiffs(void) {
     esp_vfs_spiffs_conf_t cfg = {

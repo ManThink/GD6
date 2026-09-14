@@ -55,7 +55,7 @@ static wifi_desired_state_t s_defer_state;
 #define WIFI_AP_NETMASK              "255.255.255.0"
 #define WIFI_AP_GATEWAY              "192.168.4.1"
 
-/* APSTA 共用一根射频。断开后立刻 connect 会扫信道，把 Soft-AP 饿死。
+/* Soft-AP 与 STA 共用一根射频。断开后立刻 connect 会扫信道，把 Soft-AP 饿死。
  * 退避让射频在重试间隙停在 Soft-AP 信道上。STA 是备份上行，不必抢着连。 */
 #define STA_BACKOFF_MIN_MS           2000
 #define STA_BACKOFF_MAX_MS           30000
@@ -266,7 +266,7 @@ static void apply_from_state(const wifi_desired_state_t *st, wifi_apply_kind_t k
 {
     char ssid[33] = {0};
     generate_ap_ssid(ssid, sizeof(ssid));
-    /* 用户改期望态时立刻执行，不要被上一轮失败退避拖住。 */
+    /* 用户改 Wi-Fi 期望态时立刻执行，不要被上一轮失败退避拖住。 */
     sta_reset_reconnect_backoff();
 
     if (kind == WIFI_PLAN_RF_OFF_DEFER) {

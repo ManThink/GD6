@@ -33,8 +33,8 @@
             "rssi_offset": -215.4,
             "rssi_tcomp": {"coeff_a": 0, "coeff_b": 0, "coeff_c": 20.41, "coeff_d": 2162.56, "coeff_e": 0},
             "tx_enable": true,
-            "tx_freq_min": 865000000,
-            "tx_freq_max": 867000000,
+            "tx_freq_min": 863000000,
+            "tx_freq_max": 928000000,
             "tx_gain_lut": [
                 {"rf_power": 12, "pa_gain": 1, "pwr_idx": 12},
                 {"rf_power": 13, "pa_gain": 1, "pwr_idx": 13},

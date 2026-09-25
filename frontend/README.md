@@ -1,5 +1,7 @@
 # GD6 Web 控制台
 
+[简体中文](./README.md) | [English](./README.en.md) | [返回项目导航 / Project navigation](../README.md)
+
 ## Windows 本地验证
 
 在仓库根目录使用 PowerShell 运行：

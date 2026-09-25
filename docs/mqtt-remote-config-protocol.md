@@ -1,5 +1,7 @@
 # GD6 MQTT Remote Config 完整联调协议
 
+[简体中文](./mqtt-remote-config-protocol.md) | [English](./mqtt-remote-config-protocol.en.md) | [返回项目导航 / Project navigation](../README.md)
+
 > 本文描述当前仓库实现，不是与实现无关的抽象规范。服务端、MQTT 客户端和测试用例应以本文对应的当前源码行为为准；固件升级后应重新核对源码。
 
 ## 1. 协议概述

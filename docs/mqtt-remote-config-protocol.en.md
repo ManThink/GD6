@@ -1,5 +1,7 @@
 # GD6 MQTT Remote Configuration Integration Protocol
 
+[简体中文](./mqtt-remote-config-protocol.md) | [English](./mqtt-remote-config-protocol.en.md) | [返回项目导航 / Project navigation](../README.md)
+
 > This document describes the implementation in the current repository. It is not an implementation-independent abstract specification. Server implementations, MQTT clients, and test cases should follow the current source behavior documented here; recheck the source after every firmware upgrade.
 
 ## 1. Protocol Overview

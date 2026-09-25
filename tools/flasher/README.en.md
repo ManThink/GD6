@@ -1,6 +1,10 @@
 # ESP32 Serial Flasher (Standalone)
 
+[简体中文](./README.md) | [English](./README.en.md) | [返回项目导航 / Project navigation](../../README.md)
+
 A self-contained, offline-capable **ESP32 WebSerial flasher** with a **firmware management console**. It is based on Espressif's official `esptool-js` and flashes locally connected ESP32 chips (ESP32 / S2 / S3 / C3 / C6 / H2) over USB serial from a desktop browser.
+
+> This is a **production-line / batch flashing tool** for ESP32 boards connected to your computer over USB. It is separate from the gateway firmware's network OTA update feature: it is not installed on the gateway and does not use SPIFFS space.
 
 ## Browser Requirements
 
@@ -28,6 +32,15 @@ docker compose up -d             # Build and start the flasher + Caddy
 ```
 
 > **You must set `FLASHER_HOST`:** Browsers do not send SNI when accessing HTTPS by IP address. If Caddy does not have a matching default certificate, the TLS handshake fails with `ERR_SSL_PROTOCOL_ERROR`. `FLASHER_HOST` in `.env` makes Caddy issue a self-signed certificate for that IP address or hostname and uses `default_sni` for connections without SNI. The default is `localhost`, which is suitable only for local access.
+
+- **Why HTTPS is included (Caddy self-signed certificate):** WebSerial works only in a secure context (`localhost` or HTTPS). Accessing `http://server-IP` over a LAN disables browser serial flashing, so Docker Compose uses Caddy to terminate HTTPS and proxy requests to `server.py`.
+- On first access, the browser displays a **certificate warning** because the certificate is self-signed. After proceeding, the page remains a secure context and flashing is available. To remove the warning, import Caddy's root CA (`/data/caddy/pki/authorities/local/root.crt` in the `caddy-data` volume) into the client's trust store, or configure a real domain and certificate in `Caddyfile`.
+- **Persistent data:** Firmware images and accounts (`users.json`) are stored in the named `flasher-data` volume, mounted at `/data` in the container, and survive container recreation. The default **`admin` / `admin`** administrator is created on first startup; change its password immediately after logging in.
+- **Ports:** Only `443` and `80` (redirecting to HTTPS) are published. `server.py` listens only on the internal Compose network and is not exposed directly.
+- Serial flashing runs **in the browser**; the container needs **no USB or serial-device permissions**.
+- **Do not expose the service to the public internet or an untrusted network.** Its login and transport security boundary is intended for a trusted LAN.
+
+Useful commands: `docker compose logs -f` to follow logs, `docker compose down` to stop while retaining data volumes, and `docker compose down -v` to stop and **delete the data volumes as well**.
 
 ## Login and Accounts
 
@@ -66,6 +79,48 @@ The flash table contains five rows. Default offsets match this repository's `par
 - **Initial flash of a blank or fully erased chip**: Upload the matching `bootloader.bin`, `partition-table.bin`, and `ota_data_initial.bin` files to the Management Console. PlatformIO build artifacts are under `.pio/build/<env>/`, with the partition table in its `partition_table/` subdirectory. Select an image in each of the first three rows; selecting an image automatically enables that row. Then flash them together with App and fs.
 - Every row's offset can be edited manually. After changing the layout in `partitions.csv`, update the default offsets in `ROWS` in `app.js`.
 
+## Backend API Contract (Implemented in server.py)
+
+| Operation | Request | Response / Payload |
+| --- | --- | --- |
+| List images | `GET /api/firmware` | `[{name,type,size,mtime}]` |
+| Download | `GET /api/firmware/<name>` | Raw `.bin` bytes |
+| Upload | `POST /api/firmware` | Multipart form: `file` / `name` / `type` (`full`/`app`/`fs`/`bootloader`/`partition`/`otadata`) |
+| Delete | `DELETE /api/firmware/<name>` | — |
+| Log in | `POST /api/login` | `{username,password}` → `{token,user,role,expires_in}` |
+| Current user | `GET /api/me` (Bearer) | `{user,role}` |
+| Log out | `POST /api/logout` (Bearer) | 204 |
+| User management | `GET/POST /api/users`, `PUT/DELETE /api/users/<name>` (admin) | — |
+
+> All `/api/firmware` operations above require `Authorization: Bearer <token>`. Uploading and deleting require the admin role.
+
+Images are stored in `tools/flasher/firmware_store/`, which is gitignored. Each image has a `<name>.type` sidecar file that records its type.
+
+The flasher can also target another server implementing this contract through `?api=http://other-address`.
+
+## Flashing Engine
+
+`esptool-js@0.5.7` is bundled in `vendor/esptool-js.bundle.js`. It works **offline** without an internet connection.
+
 ## If the Device Cannot Connect
 
 Hold the board's **BOOT** button, press **EN/RST** once, then retry after the board enters download mode.
+
+## Tests
+
+Run from the repository root:
+
+```powershell
+node --test tools/flasher/test_flash_plan.mjs tools/flasher/test_full_image_selection.mjs tools/flasher/test_full_mode_integration.mjs tools/flasher/test_image_types.mjs tools/flasher/test_reset.mjs tools/flasher/test_app_reset_integration.mjs
+node --check tools/flasher/app.js
+node --check tools/flasher/admin.js
+node --check tools/flasher/flash-plan.mjs
+node --check tools/flasher/full-image-selection.mjs
+node --check tools/flasher/image-types.mjs
+python -m unittest scripts.test_build_regions -v
+
+cd tools/flasher
+python -m unittest test_server test_auth -v
+```
+
+WebSerial flashing requires manual acceptance testing in a desktop browser with a physical ESP32.

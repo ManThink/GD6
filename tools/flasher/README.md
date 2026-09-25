@@ -1,5 +1,7 @@
 # ESP32 串口烧录工具 (Standalone)
 
+[简体中文](./README.md) | [English](./README.en.md) | [返回项目导航 / Project navigation](../../README.md)
+
 一个自包含、可离线的 **ESP32 WebSerial 串口烧录工具** + **固件管理后台**。基于
 Espressif 官方 `esptool-js`，在桌面浏览器里通过 USB 串口烧录连接到本机的 ESP32
 芯片（ESP32 / S2 / S3 / C3 / C6 / H2）。
@@ -155,6 +157,8 @@ docker compose up -d             # 构建并启动 flasher + Caddy
 如果是在浏览器崩溃、强制关闭页面或 USB 意外拔出后重试 GD6，请先给设备断电重启，再重新进入下载模式。
 
 ## 测试
+
+从仓库根目录运行：
 
 ```powershell
 node --test tools/flasher/test_flash_plan.mjs tools/flasher/test_full_image_selection.mjs tools/flasher/test_full_mode_integration.mjs tools/flasher/test_image_types.mjs tools/flasher/test_reset.mjs tools/flasher/test_app_reset_integration.mjs tools/flasher/test_tpl5010_feed.mjs tools/flasher/test_app_watchdog_integration.mjs tools/flasher/test_gateway_id_uart0.mjs

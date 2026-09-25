@@ -1,8 +1,22 @@
 # GD6
 
+[简体中文](./README.zh-CN.md) | [English](./README.en.md) | [返回项目导航 / Project navigation](README.md)
+
 An ESP32-S3-based LoRaWAN gateway that runs the Semtech packet forwarder, with optional BasicStation support, and uses an SX1302 concentrator with dual SX1250 RF front ends. W5500 SPI Ethernet is the primary uplink, while optional 4G cellular (UART PPP) and WiFi STA links provide automatic failover. The gateway also provides a WiFi Soft-AP configuration fallback and a full-featured web management interface and REST API.
 
 The build stack is **PlatformIO + ESP-IDF** (`framework = espidf`, with the platform pinned to `espressif32 @ 6.13.0`, corresponding to IDF 5.5), targeting the `esp32-s3-devkitc-1` board.
+
+## Quick Navigation
+
+| What you want to do | Start here |
+| --- | --- |
+| Find hardware design, parts, and pin assignments | [Hardware project](./hardware/GD61x.eprj2), [BOM](./hardware/BOM_GD61x_V1.8.xls), [hardware specifications](#hardware-specifications) |
+| Build firmware or select a LoRaWAN region | [Building and flashing](#building-and-flashing), [regional templates](./data/regions/), [build script](./scripts/build_regions.py) |
+| Flash a device from a browser | [Serial flasher guide](./tools/flasher/README.en.md) |
+| Modify the web console or run frontend tests | [Frontend guide](./frontend/README.en.md), [feature pages](./frontend/src/features/), [UI translations](./frontend/src/i18n/) |
+| Integrate remote configuration over MQTT | [Full integration protocol](./docs/mqtt-remote-config-protocol.en.md) |
+| Find REST APIs or configuration files | [Configuration](#configuration), [default configuration directory](./data/) |
+| Explore firmware and components | [Directory structure](#directory-structure), [startup sequence](#startup-sequence), [firmware source](./src/), [components](./components/) |
 
 ## Hardware Specifications
 
@@ -75,6 +89,13 @@ The SPI clock runs at 8 MHz and is configurable from 1 to 16 MHz. The SX1302's o
 ## Directory Structure
 
 ```text
+├── README.md                      # Bilingual documentation entry point and task navigation
+├── README.zh-CN.md / README.en.md  # Chinese / English project guide
+├── docs/                          # Full MQTT remote-configuration protocol (ZH/EN)
+├── hardware/GD61x.eprj2            # Hardware design project
+├── hardware/BOM_GD61x_V1.8.xls     # Gateway bill of materials
+├── hardware/BOM_GD6-Downloader_V1.2.xls  # Downloader bill of materials
+├── GD6.png                        # Hardware image
 ├── src/                           # Main application code (strict -Wall)
 │   ├── main.c                     # Entry point with six startup phases (phase 0–5)
 │   ├── ethernet_w5500.c/h         # W5500 SPI Ethernet driver
@@ -100,6 +121,11 @@ The SPI clock runs at 8 MHz and is configurable from 1 to 16 MHz. The SX1302's o
 │   ├── basicstation/              # Semtech BasicStation 2.0.6 (alternative uplink driver)
 │   └── esp_modem/                 # 4G PPP module component
 ├── frontend/                      # Web UI source (Vite); build output goes to data/web/
+│   ├── src/features/              # Feature pages and their tests
+│   ├── src/api/                   # Gateway API access
+│   ├── src/i18n/                  # UI internationalization
+│   ├── e2e/                       # Browser end-to-end tests
+│   └── README.md / README.en.md   # Frontend development and validation guides (ZH/EN)
 ├── data/                          # SPIFFS file-system image (flashed with uploadfs)
 │   ├── web/                       # Web UI static files (build output)
 │   ├── global_conf.json           # Active SX1302 radio + gateway configuration
@@ -111,9 +137,13 @@ The SPI clock runs at 8 MHz and is configurable from 1 to 16 MHz. The SX1302's o
 │   └── remote_config.json         # Remote-configuration channel settings
 ├── scripts/
 │   ├── embed_defaults_copy.py     # Copies default data/ configs to .embed_gen/ for embedding at build time
-│   └── build_regions.py           # Builds firmware + SPIFFS images by region
-├── tools/                         # Flasher + LoRaWAN encryption/decryption scripts
-├── .upstream/                     # Original Semtech reference source for pre-HAL-change diffs
+│   ├── build_regions.py           # Builds firmware + SPIFFS images by region
+│   ├── version_cmake_pre.py / version_cmake_sync.py  # Firmware version synchronization
+│   └── test_*.py                  # Regional build and firmware regression tests
+├── tools/flasher/                 # Standalone WebSerial flasher, firmware management, deployment, tests (ZH/EN guide)
+├── include/                       # Reserved project headers; currently contains only template documentation
+├── lib/                           # Reserved private libraries; currently contains only template documentation
+├── version.txt                    # Firmware version
 ├── partitions.csv                 # Custom dual-OTA partition table
 ├── platformio.ini                 # PlatformIO configuration
 ├── sdkconfig.defaults             # Source of truth for SDK configuration (flash/PSRAM/board GPIO, etc.)
@@ -315,4 +345,4 @@ The following options are available in `components/sx1302_hal/Kconfig` through `
 
 ## Upstream References
 
-`components/sx1302_hal/` and `components/packet_forwarder/` are based on Semtech's official [sx1302_hal](https://github.com/Lora-net/sx1302_hal) v2.1.0. The original reference source is stored in `.upstream/`. Before changing the HAL or packet forwarder, diff the corresponding upstream files so that porting changes remain minimal and reviewable.
+`components/sx1302_hal/` and `components/packet_forwarder/` are based on Semtech's official [sx1302_hal](https://github.com/Lora-net/sx1302_hal) v2.1.0. This repository does not include an `.upstream/` directory. Before changing the HAL or packet forwarder, compare the corresponding files from the matching upstream version so that porting changes remain minimal and reviewable.

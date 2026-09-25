@@ -1,8 +1,22 @@
 # GD6
 
+[简体中文](./README.zh-CN.md) | [English](./README.en.md) | [返回项目导航 / Project navigation](README.md)
+
 基于 ESP32-S3 的 LoRaWAN 网关：运行 Semtech packet forwarder（可切换为 BasicStation），使用 SX1302 + 双 SX1250 射频前端。以 W5500 SPI 以太网为主上行链路，可选 4G 蜂窝（UART PPP）与 WiFi STA 作为备份链路自动主备切换，并提供 WiFi Soft-AP 配置回退与全功能 Web 管理界面 / REST API。
 
 构建栈为 **PlatformIO + ESP-IDF**（`framework = espidf`，platform 钉死 `espressif32 @ 6.13.0` = IDF 5.5），目标板 `esp32-s3-devkitc-1`。
+
+## 快速导航
+
+| 你想做什么 | 从这里开始 |
+| --- | --- |
+| 查硬件设计、物料和引脚 | [硬件工程](./hardware/GD61x.eprj2)、[BOM](./hardware/BOM_GD61x_V1.8.xls)、[硬件规格](#硬件规格) |
+| 编译固件或选择 LoRaWAN 区域 | [构建与烧录](#构建与烧录)、[区域模板](./data/regions/)、[构建脚本](./scripts/build_regions.py) |
+| 用浏览器烧录设备 | [串口烧录工具说明](./tools/flasher/README.md) |
+| 修改 Web 控制台、运行前端测试 | [前端说明](./frontend/README.md)、[功能页面](./frontend/src/features/)、[界面翻译](./frontend/src/i18n/) |
+| 对接 MQTT 远程配置 | [完整联调协议](./docs/mqtt-remote-config-protocol.md) |
+| 查 REST API 或配置文件 | [配置方式](#配置方式)、[默认配置目录](./data/) |
+| 阅读固件和组件 | [目录结构](#目录结构)、[启动流程](#启动流程)、[固件源码](./src/)、[组件](./components/) |
 
 ## 硬件规格
 
@@ -74,7 +88,14 @@ SPI 时钟 8 MHz（1–16 MHz 可配）。SX1302 自身的 POWER_EN 已禁用，
 
 ## 目录结构
 
-```
+```text
+├── README.md                      # 双语文档入口与按用途导航
+├── README.zh-CN.md / README.en.md  # 中文 / 英文项目说明
+├── docs/                          # MQTT 远程配置完整联调协议（中英）
+├── hardware/GD61x.eprj2            # 硬件设计工程
+├── hardware/BOM_GD61x_V1.8.xls     # 网关物料清单
+├── hardware/BOM_GD6-Downloader_V1.2.xls  # 下载器物料清单
+├── GD6.png                        # 硬件图片
 ├── src/                           # 主应用代码（严格 -Wall）
 │   ├── main.c                     # 入口，分 6 阶段启动 (phase 0~5)
 │   ├── ethernet_w5500.c/h         # W5500 SPI 以太网驱动
@@ -100,6 +121,11 @@ SPI 时钟 8 MHz（1–16 MHz 可配）。SX1302 自身的 POWER_EN 已禁用，
 │   ├── basicstation/              # Semtech BasicStation 2.0.6（备用上行驱动）
 │   └── esp_modem/                 # 4G PPP 模组组件
 ├── frontend/                      # Web UI 源码（Vite），构建产物落 data/web/
+│   ├── src/features/              # 按功能组织的页面及测试
+│   ├── src/api/                   # 网关 API 访问
+│   ├── src/i18n/                  # 界面国际化
+│   ├── e2e/                       # 浏览器端到端测试
+│   └── README.md / README.en.md   # 前端开发与验证说明（中英）
 ├── data/                          # SPIFFS 文件系统镜像（uploadfs 烧录）
 │   ├── web/                       # Web UI 静态文件（构建产物）
 │   ├── global_conf.json           # 当前激活的 SX1302 射频 + 网关配置
@@ -111,9 +137,13 @@ SPI 时钟 8 MHz（1–16 MHz 可配）。SX1302 自身的 POWER_EN 已禁用，
 │   └── remote_config.json         # 远程配置通道设置
 ├── scripts/
 │   ├── embed_defaults_copy.py     # 构建期把 data/ 默认配置同步到 .embed_gen/ 供内嵌
-│   └── build_regions.py           # 按区域一键构建固件 + SPIFFS 镜像
-├── tools/                         # 烧录器 (flasher) + LoRaWAN 加解密脚本
-├── .upstream/                     # Semtech 原始参考源码（改 HAL 前 diff 用）
+│   ├── build_regions.py           # 按区域一键构建固件 + SPIFFS 镜像
+│   ├── version_cmake_pre.py / version_cmake_sync.py  # 固件版本同步
+│   └── test_*.py                  # 区域构建与固件回归测试
+├── tools/flasher/                 # 独立 WebSerial 烧录工具、固件管理、部署与测试（中英说明）
+├── include/                       # 项目头文件预留目录，当前仅含模板说明
+├── lib/                           # 私有库预留目录，当前仅含模板说明
+├── version.txt                    # 固件版本
 ├── partitions.csv                 # 自定义双 OTA 分区表
 ├── platformio.ini                 # PlatformIO 配置
 ├── sdkconfig.defaults             # SDK 配置真源（flash/PSRAM/板级 GPIO 等）
@@ -314,4 +344,4 @@ Soft-AP SSID 正常情况下由 `/spiffs/global_conf.json` 中的 `gateway_conf.
 
 ## 参考上游
 
-`components/sx1302_hal/` 与 `components/packet_forwarder/` 基于 Semtech 官方 [sx1302_hal](https://github.com/Lora-net/sx1302_hal) v2.1.0 适配，原始参考代码保存在 `.upstream/`。修改 HAL 或 packet forwarder 前先与上游对应文件 diff，保持移植改动最小可审查。
+`components/sx1302_hal/` 与 `components/packet_forwarder/` 基于 Semtech 官方 [sx1302_hal](https://github.com/Lora-net/sx1302_hal) v2.1.0 适配，当前仓库未包含 `.upstream/` 目录。修改 HAL 或 packet forwarder 前，应与上游对应版本的文件比较，保持移植改动最小可审查。

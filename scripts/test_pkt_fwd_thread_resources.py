@@ -7,9 +7,14 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 SOURCE_PATH = ROOT / "components/packet_forwarder/src/lora_pkt_fwd.c"
+WRAPPER_PATH = ROOT / "components/packet_forwarder/src/pkt_fwd.c"
 C_NON_CODE = re.compile(
     r'//[^\r\n]*|/\*.*?\*/|"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'',
     re.DOTALL,
+)
+EXIT_MACRO = re.compile(
+    r"#define\s+exit\s*\(\s*code\s*\)\s*do\s*\{.*?\}\s*while\s*\(\s*0\s*\)",
+    re.S,
 )
 
 
@@ -44,7 +49,16 @@ class PktFwdThreadResourcesTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
         cls.source = SOURCE_PATH.read_text(encoding="utf-8")
+        cls.wrapper = WRAPPER_PATH.read_text(encoding="utf-8")
         cls.main = function_body(cls.source, "lora_pkt_fwd_main")
+        cls.exit_macro = cls._exit_macro(cls.source)
+
+    @staticmethod
+    def _exit_macro(source: str) -> str:
+        match = EXIT_MACRO.search(code_without_literals_and_comments(source))
+        if not match:
+            raise AssertionError("找不到 exit() 重定向宏")
+        return match.group(0)
 
     def test_worker按实际负载分别配置内部栈(self) -> None:
         configurations = (
@@ -101,6 +115,76 @@ class PktFwdThreadResourcesTest(unittest.TestCase):
             r"if\s*\(\s*gps_enabled\s*==\s*true\s*\)\s*\{\s*"
             r"i\s*=\s*lgw_gps_disable",
             "GPS 设备可能在线程创建前已经打开，失败清理不能只依赖线程标志",
+        )
+
+    def test_pkt_fwd主函数跑在xTaskCreate的wrapper上而不是pthread(self) -> None:
+        start = function_body(self.wrapper, "pkt_fwd_start")
+        self.assertIn("xTaskCreatePinnedToCore(pkt_fwd_task", start)
+        self.assertNotIn("pthread_create(", start)
+        task = function_body(self.wrapper, "pkt_fwd_task")
+        self.assertIn("lora_pkt_fwd_main()", task)
+        self.assertIn("vTaskDelete(NULL)", task)
+        self.assertIn("xSemaphoreGive(s_exit_sem)", task)
+        self.assertLess(
+            task.index("s_task = xTaskGetCurrentTaskHandle()"),
+            task.index("lora_pkt_fwd_main()"),
+        )
+
+    def test_exit宏不得对非pthread的wrapper直接pthread_exit(self) -> None:
+        """lora_pkt_fwd_main 的 getaddrinfo/JSON/socket 失败都走 exit()。
+        ESP-IDF pthread_exit() 在 xTaskCreate 任务上会 assert：
+        Failed to find pthread for current task!
+        """
+        self.assertIn("pkt_fwd_exit_current_task()", self.exit_macro)
+        self.assertNotIn("pthread_exit(", self.exit_macro)
+        self.assertIn("exit_sig = true", self.exit_macro)
+        self.assertIn("pkt_fwd_force_unlock_all()", self.exit_macro)
+
+    def test_wrapper中止必须通知等待者并删除自身而不是pthread_exit(self) -> None:
+        self.assertIn('#include "pkt_fwd_exit.h"', self.wrapper)
+        body = function_body(self.wrapper, "pkt_fwd_exit_current_task")
+        compare = body.index("pkt_fwd_task_is_wrapper(")
+        handle = body.index("xTaskGetCurrentTaskHandle()")
+        wrapper_cmp = body.index("s_task")
+        pthread_exit = body.index("pthread_exit(")
+        vdelete = body.index("vTaskDelete(NULL)")
+        give = body.index("xSemaphoreGive(s_exit_sem)")
+        clear = body.index("s_task = NULL")
+        cleanup = body.index("pkt_fwd_wrapper_abort_cleanup()")
+        self.assertIn("s_task == NULL", body)
+        self.assertLess(compare, vdelete)
+        self.assertLess(handle, vdelete)
+        self.assertLess(wrapper_cmp, vdelete)
+        self.assertLess(cleanup, vdelete)
+        self.assertLess(clear, vdelete)
+        self.assertLess(give, vdelete)
+        self.assertLess(vdelete, pthread_exit)
+        self.assertNotIn("pthread_exit(", body[:vdelete])
+
+        hw = function_body(self.source, "pkt_fwd_wrapper_abort_cleanup")
+        self.assertIn("lgw_gps_disable", hw)
+        self.assertIn("lgw_stop()", hw)
+        self.assertIn("sock_up", hw)
+        self.assertIn("sock_down", hw)
+
+    def test_getaddrinfo失败应在exit_sig前重试而不是立刻abort(self) -> None:
+        body = function_body(self.source, "resolve_server")
+        self.assertIn("getaddrinfo(", body)
+        self.assertIn("wait_ms(", body)
+        self.assertIn("exit_sig", body)
+        self.assertIn("quit_sig", body)
+        fail_log = body.index("getaddrinfo on address")
+        stop_return = body.index("return -1", fail_log)
+        retry_wait = body.index("wait_ms(", fail_log)
+        self.assertLess(fail_log, stop_return)
+        self.assertLess(stop_return, retry_wait)
+        self.assertIn(
+            'resolve_server(serv_addr, serv_port_up, &hints, &result, "up")',
+            self.main,
+        )
+        self.assertIn(
+            'resolve_server(serv_addr, serv_port_down, &hints, &result, "down")',
+            self.main,
         )
 
 

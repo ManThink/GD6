@@ -76,24 +76,29 @@ extern volatile bool exit_sig;
 extern volatile bool quit_sig;
 
 /* Upstream's main() sprinkles exit() through setup code and thread bodies to
- * abort when JSON parsing or socket setup fails. In a FreeRTOS/pthread task
- * that would kill the whole system, so we redirect to pthread_exit() -- it
- * gracefully terminates *only* the current task regardless of the function's
- * return type. The parent pkt_fwd wrapper task is then responsible for noticing
- * the death (via exit_sig) and cleaning up the rest.
+ * abort when JSON parsing or socket setup fails. libc exit() would kill the
+ * whole firmware, so we redirect here.
+ *
+ * lora_pkt_fwd_main() 跑在 xTaskCreate 的 wrapper 任务上，worker 才是
+ * pthread_create 出来的。ESP-IDF 的 pthread_exit() 只能用在 pthread 上，
+ * 对 wrapper 调用会 assert：Failed to find pthread for current task。
+ * pkt_fwd_exit_current_task() 按当前任务分流：wrapper 走 vTaskDelete，
+ * worker 走 pthread_exit。
  *
  * Many upstream exit() sites fire while holding one of the shared mutexes
- * (mx_concent, mx_meas_*, etc.). pthread_exit() does NOT release them, so
- * surviving threads would deadlock on their next lock attempt. We preemptively
- * unlock all known mutexes before exiting; pthread_mutex_unlock() on a mutex
- * this thread does not own returns EPERM and leaves state intact, which is
- * harmless. The implementation lives below (after the mutex definitions). */
+ * (mx_concent, mx_meas_*, etc.). pthread_exit() / vTaskDelete() do NOT
+ * release them, so surviving threads would deadlock on their next lock
+ * attempt. We preemptively unlock all known mutexes before exiting;
+ * pthread_mutex_unlock() on a mutex this thread does not own returns EPERM
+ * and leaves state intact, which is harmless. The implementation lives
+ * below (after the mutex definitions). */
 void pkt_fwd_force_unlock_all(void);
+void pkt_fwd_exit_current_task(void);
 #define exit(code) do { ESP_LOGE("pkt_fwd", "exit(%d) @ %s:%d", \
                                  (int)(code), __FILE__, __LINE__); \
                         exit_sig = true; \
                         pkt_fwd_force_unlock_all(); \
-                        pthread_exit(NULL); \
+                        pkt_fwd_exit_current_task(); \
                      } while (0)
 
 #include "trace.h"
@@ -364,6 +369,27 @@ void pkt_fwd_force_unlock_all(void) {
     pthread_mutex_unlock(&mx_stat_rep);
 }
 
+/* wrapper 在 pthread_create 之前 abort：回收已打开的 GPS/socket，停掉可能
+ * 已 lgw_start 的集中器。worker 路径不得调用——主循环还在用这些资源。 */
+void pkt_fwd_wrapper_abort_cleanup(void)
+{
+    if (gps_enabled == true) {
+        (void)lgw_gps_disable(gps_tty_fd);
+        gps_enabled = false;
+    }
+    if (sock_up >= 0) {
+        shutdown(sock_up, SHUT_RDWR);
+        close(sock_up);
+        sock_up = -1;
+    }
+    if (sock_down >= 0) {
+        shutdown(sock_down, SHUT_RDWR);
+        close(sock_down);
+        sock_down = -1;
+    }
+    (void)lgw_stop();
+}
+
 /* -------------------------------------------------------------------------- */
 /* --- PRIVATE FUNCTIONS DECLARATION ---------------------------------------- */
 
@@ -386,6 +412,10 @@ static void gps_process_sync(void);
 static void gps_process_coords(void);
 
 static int get_tx_gain_lut_index(uint8_t rf_chain, int8_t rf_power, uint8_t * lut_index);
+
+static int resolve_server(const char *host, const char *port,
+                          const struct addrinfo *hints,
+                          struct addrinfo **result, const char *tag);
 
 /* threads.
  * ESP32 port: upstream signatures were `void thread_X(void)` but pthread_create
@@ -1527,6 +1557,29 @@ static int send_tx_ack(uint8_t token_h, uint8_t token_l, enum jit_error_e error,
     return send(sock_down, (void *)buff_ack, buff_index, 0);
 }
 
+#define PKT_FWD_DNS_RETRY_MS 5000
+
+/* GOT_IP 之后 DNS 仍可能短暂不可用。上游失败即 exit()；在 ESP32 上会干掉
+ * wrapper 任务。exit_sig 之前按间隔重试。 */
+static int resolve_server(const char *host, const char *port,
+                          const struct addrinfo *hints,
+                          struct addrinfo **result, const char *tag)
+{
+    int i;
+    for (;;) {
+        i = getaddrinfo(host, port, hints, result);
+        if (i == 0) {
+            return 0;
+        }
+        MSG("ERROR: [%s] getaddrinfo on address %s (PORT %s) returned %s\n",
+            tag, host, port, gai_strerror(i));
+        if (exit_sig || quit_sig) {
+            return -1;
+        }
+        wait_ms(PKT_FWD_DNS_RETRY_MS);
+    }
+}
+
 /* -------------------------------------------------------------------------- */
 /* --- MAIN FUNCTION -------------------------------------------------------- */
 
@@ -1709,9 +1762,7 @@ int lora_pkt_fwd_main(void)
     hints.ai_socktype = SOCK_DGRAM;
 
     /* look for server address w/ upstream port */
-    i = getaddrinfo(serv_addr, serv_port_up, &hints, &result);
-    if (i != 0) {
-        MSG("ERROR: [up] getaddrinfo on address %s (PORT %s) returned %s\n", serv_addr, serv_port_up, gai_strerror(i));
+    if (resolve_server(serv_addr, serv_port_up, &hints, &result, "up") != 0) {
         exit(EXIT_FAILURE);
     }
 
@@ -1743,9 +1794,7 @@ int lora_pkt_fwd_main(void)
     freeaddrinfo(result);
 
     /* look for server address w/ downstream port */
-    i = getaddrinfo(serv_addr, serv_port_down, &hints, &result);
-    if (i != 0) {
-        MSG("ERROR: [down] getaddrinfo on address %s (port %s) returned %s\n", serv_addr, serv_port_down, gai_strerror(i));
+    if (resolve_server(serv_addr, serv_port_down, &hints, &result, "down") != 0) {
         exit(EXIT_FAILURE);
     }
 

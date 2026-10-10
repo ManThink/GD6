@@ -1,9 +1,11 @@
 #include "pkt_fwd.h"
+#include "pkt_fwd_exit.h"
 
 #include <stdbool.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdint.h>
+#include <pthread.h>
 
 #include "esp_log.h"
 #include "esp_timer.h"
@@ -24,8 +26,32 @@ extern int64_t lora_pkt_fwd_last_ack_us(void);
 static TaskHandle_t s_task = NULL;
 static SemaphoreHandle_t s_exit_sem = NULL;
 
+/* lora_pkt_fwd.c：wrapper 在 pthread_create 之前 abort 时回收 GPS/socket/SX1302。 */
+void pkt_fwd_wrapper_abort_cleanup(void);
+
+void pkt_fwd_exit_current_task(void)
+{
+    /* s_task 是 xTaskCreate 出来的 wrapper，worker 才是 pthread。
+     * s_task == NULL 只会发生在句柄写回之前，那时还没有 worker。 */
+    if (s_task == NULL ||
+        pkt_fwd_task_is_wrapper(xTaskGetCurrentTaskHandle(), s_task)) {
+        pkt_fwd_wrapper_abort_cleanup();
+        ESP_LOGW(TAG, "pkt_fwd main aborted -- wrapper task exiting");
+        s_task = NULL;
+        if (s_exit_sem) {
+            xSemaphoreGive(s_exit_sem);
+        }
+        vTaskDelete(NULL);
+        return;
+    }
+    pthread_exit(NULL);
+}
+
 static void pkt_fwd_task(void *arg) {
     (void)arg;
+    /* 优先级高于 app_main 时，任务可能在 xTaskCreate 写回 s_task 之前就运行。
+     * exit() 分流依赖 s_task == 当前句柄，这里先钉死。 */
+    s_task = xTaskGetCurrentTaskHandle();
     ESP_LOGI(TAG, "pkt_fwd task starting (stack=%u)", (unsigned)uxTaskGetStackHighWaterMark(NULL));
     int rc = lora_pkt_fwd_main();
     ESP_LOGW(TAG, "pkt_fwd main returned %d -- task exiting", rc);

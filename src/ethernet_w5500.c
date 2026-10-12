@@ -32,6 +32,7 @@
 #include "parson.h"
 
 #include "ethernet_w5500.h"
+#include "net_route_mgr.h"
 #include "wifi_ap.h"
 
 static const char *TAG = "w5500";
@@ -728,6 +729,7 @@ esp_err_t ethernet_w5500_get_ip_config(esp_netif_ip_info_t *ip_info,
 
 esp_err_t ethernet_w5500_deinit(void)
 {
+    net_route_mgr_set_eth_link_up(false);
     if (s_handlers_registered) {
         esp_event_handler_unregister(ETH_EVENT, ESP_EVENT_ANY_ID, &eth_event_cb);
         esp_event_handler_unregister(IP_EVENT,  IP_EVENT_ETH_GOT_IP,  &got_ip_cb);
@@ -780,6 +782,7 @@ static void eth_event_cb(void *arg, esp_event_base_t base, int32_t id, void *dat
     case ETHERNET_EVENT_STOP:
         ESP_LOGI(TAG, "Driver stopped");
         xEventGroupClearBits(s_eth_event_grp, BIT_LINK_UP | BIT_GOT_IP);
+        net_route_mgr_set_eth_link_up(false);
         break;
     case ETHERNET_EVENT_CONNECTED: {
         uint8_t mac[6] = {0};
@@ -795,12 +798,14 @@ static void eth_event_cb(void *arg, esp_event_base_t base, int32_t id, void *dat
                  s_link_speed_mbps,
                  s_link_full_duplex ? "FULL" : "HALF");
         xEventGroupSetBits(s_eth_event_grp, BIT_LINK_UP);
+        net_route_mgr_set_eth_link_up(true);
         break;
     }
     case ETHERNET_EVENT_DISCONNECTED:
         ESP_LOGW(TAG, "Link DOWN");
         s_link_speed_mbps = 0;
         xEventGroupClearBits(s_eth_event_grp, BIT_LINK_UP | BIT_GOT_IP);
+        net_route_mgr_set_eth_link_up(false);
         break;
     default:
         break;

@@ -330,6 +330,7 @@ class CellularLifecycleSafetyTest(unittest.TestCase):
         for name, assignment in (
             ("net_route_mgr_set_netifs", "s.ppp = ppp;"),
             ("net_route_mgr_set_eth_netif", "s.eth = eth;"),
+            ("net_route_mgr_set_eth_link_up", "s.eth_link_up = up;"),
             ("net_route_mgr_set_ppp_netif", "s.ppp = ppp;"),
             ("net_route_mgr_set_sta_netif", "s.sta = sta;"),
             ("net_route_mgr_set_priority", "s.primary = primary;"),

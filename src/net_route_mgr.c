@@ -16,6 +16,7 @@ static struct {
     esp_netif_t *eth;
     esp_netif_t *ppp;
     esp_netif_t *sta;
+    bool         eth_link_up;
 } s = { .primary = NET_LINK_ETH };
 
 static StaticSemaphore_t s_route_mutex_storage;
@@ -55,6 +56,12 @@ static bool netif_has_ip(esp_netif_t *nif)
     return ip.ip.addr != 0;
 }
 
+/* 静态 IP 在 PHY 断开后仍可从 netif 读到，不能单凭有地址就当 ETH 可用。 */
+static bool eth_usable(void)
+{
+    return s.eth_link_up && netif_has_ip(s.eth);
+}
+
 static void on_ip_event(void *arg, esp_event_base_t base, int32_t id, void *data)
 {
     (void)arg; (void)base; (void)id; (void)data;
@@ -63,7 +70,7 @@ static void on_ip_event(void *arg, esp_event_base_t base, int32_t id, void *data
 
 static void reevaluate_locked(void)
 {
-    bool eth_up = netif_has_ip(s.eth);
+    bool eth_up = eth_usable();
     bool sta_up = netif_has_ip(s.sta);
     bool ppp_up = netif_has_ip(s.ppp);
 
@@ -104,6 +111,7 @@ void net_route_mgr_set_netifs(esp_netif_t *eth, esp_netif_t *ppp)
     route_lock();
     s.eth = eth;
     s.ppp = ppp;
+    if (!eth) s.eth_link_up = false;
     reevaluate_locked();
     route_unlock();
 }
@@ -112,6 +120,15 @@ void net_route_mgr_set_eth_netif(esp_netif_t *eth)
 {
     route_lock();
     s.eth = eth;
+    if (!eth) s.eth_link_up = false;
+    reevaluate_locked();
+    route_unlock();
+}
+
+void net_route_mgr_set_eth_link_up(bool up)
+{
+    route_lock();
+    s.eth_link_up = up;
     reevaluate_locked();
     route_unlock();
 }
@@ -151,7 +168,7 @@ bool net_route_mgr_has_uplink(void)
 {
     route_lock();
     bool has_uplink =
-        netif_has_ip(s.eth) || netif_has_ip(s.sta) || netif_has_ip(s.ppp);
+        eth_usable() || netif_has_ip(s.sta) || netif_has_ip(s.ppp);
     route_unlock();
     return has_uplink;
 }

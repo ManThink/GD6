@@ -30,15 +30,17 @@ void net_route_mgr_set_netifs(esp_netif_t *eth, esp_netif_t *ppp);
 /** Update only the ETH netif handle. Pass NULL to clear. Triggers reevaluate. */
 void net_route_mgr_set_eth_netif(esp_netif_t *eth);
 
+/** 有线 PHY 是否已连接。静态 IP 在网线断开后仍会留在 netif 上，
+ *  必须与 IP 分开跟踪，否则默认路由会一直占着 ETH。 */
+void net_route_mgr_set_eth_link_up(bool up);
+
 /** Update only the PPP netif handle. Pass NULL to clear (e.g. after teardown). Triggers reevaluate. */
 void net_route_mgr_set_ppp_netif(esp_netif_t *ppp);
 
 /** Update only the WiFi STA netif handle. Pass NULL to clear. Triggers reevaluate. */
 void net_route_mgr_set_sta_netif(esp_netif_t *sta);
 
-/** 当前是否有任一上行链路（ETH 或 PPP）拿到有效 IP。返回一个瞬时快照。
- *  与本模块其它函数一样，netif 句柄的读写无显式锁；建议在启动序列或事件
- *  循环任务中调用，此时写路径已稳定。 */
+/** 当前是否有任一可用上行（ETH 需 PHY 连接且有 IP；STA/PPP 有 IP 即可）。 */
 bool net_route_mgr_has_uplink(void);
 
 #ifdef __cplusplus

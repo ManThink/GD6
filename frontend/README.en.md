@@ -1,5 +1,7 @@
 # GD6 Web Console
 
+[简体中文](./README.md) | [English](./README.en.md) | [返回项目导航 / Project navigation](../README.md)
+
 ## Local Validation on Windows
 
 Run the following commands in PowerShell from the repository root:

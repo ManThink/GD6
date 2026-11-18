@@ -66,7 +66,8 @@ void dbg_log_buffer_to_file(FILE * file, uint8_t * buffer, uint16_t size) {
     time_t t;
 
     t = time(NULL);
-    strftime(stat_timestamp, sizeof stat_timestamp, "%F %T %Z", gmtime(&t));
+    /* UTC 调试记录显式标记 GMT，避免 newlib 的 %Z 读取本地时区名称。 */
+    strftime(stat_timestamp, sizeof stat_timestamp, "%Y-%m-%d %H:%M:%S GMT", gmtime(&t));
     fprintf(file, "---------(%s)------------\n", stat_timestamp);
     for (i = 0; i < size; i++) {
         fprintf(file, "%02X ", buffer[i]);

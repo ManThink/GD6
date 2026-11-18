@@ -75,10 +75,10 @@ SPI 时钟 8 MHz（1–16 MHz 可配）。SX1302 自身的 POWER_EN 已禁用，
 
 - **LoRa 数据包转发**：运行 Semtech 标准 packet forwarder（UDP），支持上/下行与 JiT 下行调度；亦可切换为 **BasicStation**（LNS/WSS 协议栈）
 - **多上行链路主备切换**（`src/net_route_mgr.c`）：以太网 / 4G PPP / WiFi STA 三链路，默认以太网优先，链路故障自动 fallback、恢复后切回
-- **W5500 以太网**：DHCP / 静态 IP 双模式，SNTP 时间同步（ntp.aliyun.com 等 3 源）
+- **W5500 以太网**：DHCP / 静态 IP 双模式，SNTP 时间同步（默认 ntp.aliyun.com 等 3 源，可在控制台修改）
 - **蜂窝 4G**（`src/cellular_4g.c`）：UART PPP 拨号（启动 115200 二线，协商硬件流控后升到 921600），非阻塞后台 supervisor，SIM/注册/信号/运营商状态经 AT 命令查询
 - **WiFi**：Soft-AP 配置回退网络 + STA 上行 + 扫描
-- **Web 管理界面 + REST API**：以太网/WiFi/LoRa/4G 配置、实时状态、日志、文件系统、固件升级、用户管理
+- **Web 管理界面 + REST API**：以太网/WiFi/LoRa/4G/时间同步配置、实时状态、日志、文件系统、固件升级、用户管理
 - **MQTT 桥接**（`src/mqtt_bridge.c`）：UDP↔MQTT 上下行桥，独立 TLS 连接
 - **远程 MQTT 配置通道**（`src/remote_config.c`）：与桥接完全隔离的独立 MQTT 连接，远程读写配置 + 触发重启，RPC 鉴权 = 设备登录密码
 - **固件 OTA**（`src/ota_update.c`）：Web 上传固件 → 校验（magic/SHA256）→ 写入备用 OTA 槽 → 切换启动分区 → 重启（双 A/B 分区）
@@ -134,7 +134,8 @@ SPI 时钟 8 MHz（1–16 MHz 可配）。SX1302 自身的 POWER_EN 已禁用，
 │   ├── wifi_ap.json               # WiFi AP/STA 配置
 │   ├── cellular_config.json       # 4G 配置
 │   ├── mqtt_bridge_config.json    # MQTT 桥配置
-│   └── remote_config.json         # 远程配置通道设置
+│   ├── remote_config.json         # 远程配置通道设置
+│   └── ntp_config.json            # NTP 服务器列表与本地时区
 ├── scripts/
 │   ├── embed_defaults_copy.py     # 构建期把 data/ 默认配置同步到 .embed_gen/ 供内嵌
 │   ├── build_regions.py           # 按区域一键构建固件 + SPIFFS 镜像
@@ -252,6 +253,7 @@ Soft-AP SSID 正常情况下由 `/spiffs/global_conf.json` 中的 `gateway_conf.
 | PUT | `/api/password` | 修改登录密码 |
 | GET | `/api/auth/state` | 登录态查询 |
 | GET/PUT | `/api/ethernet` | 以太网配置 |
+| GET/PUT | `/api/ntp` | NTP 服务器（最多 3 个）与本地时区；保存立即生效，重启保留 |
 | POST | `/api/ethernet/power` | 以太网上电控制 |
 | GET/PUT | `/api/wifi` · GET `/api/wifi/scan` | WiFi 配置 / 扫描 |
 | GET/PUT | `/api/lora` | LoRa 网关配置（PUT 活重启 pkt_fwd） |
@@ -264,12 +266,21 @@ Soft-AP SSID 正常情况下由 `/spiffs/global_conf.json` 中的 `gateway_conf.
 | GET · POST | `/api/firmware` · `/api/firmware/upload` | 固件信息 / OTA 上传 |
 | POST | `/api/restart` | 重启 LoRa 服务或整个系统 |
 
+时间同步页可选择 UTC−12:00 至 UTC+14:00 的常用固定偏移（含半小时和四分之一小时选项），不自动切换夏令时。默认北京时间 UTC+08:00。时区控制本地日志显示，上行报文的 `stat.time`、`rxpk.time` 仍为 UTC。
+
+`PUT /api/ntp` 示例：`{"servers":["ntp.aliyun.com"],"timezone":"CST-8"}`。`timezone` 使用控制台选项对应的 POSIX 值，如 `UTC0`、`UTC5`（UTC−05:00）、`UTC-5:30`（UTC+05:30），仅接受支持的固定偏移；省略时保留已有时区。配置保存在 `ntp_config.json` 的 `ntp.timezone`，旧文件缺少此字段时自动使用默认值。
+
+应用日志捕获启用后，串口 `ESP_LOG` 在时钟有效时增加本地时间前缀，例如 `[2026-11-18 14:21:24.123 +0800] I (12345) main: ...`，保留原来的启动毫秒数。网页日志和下载文件使用采集时记录的同一时间；`GET /api/logs` 增加 `local_time` 字符串，原 `ts_ms` 仍表示启动毫秒数。未对时的日志只显示启动时间，不追溯补写日期；修改时区仅影响之后的新日志。
+
+网页和下载保存完整日志正文，转发器 JSON 不再经过 255/199 字节的截断缓冲。网关在 PSRAM 中保留最近最多 200 条、合计 512 KiB 的日志，容量不足时按整条淘汰最早记录。此预算覆盖转发器约 140 KiB 的最大批量 JSON；内存不足或单条超过缓存容量时整条丢弃，不输出残缺 JSON。网页接口按约 128 KiB 正文分页，超出预算的首条仍完整返回，`last_seq` 指向实际返回的最后一条；下载通过稳定快照分块输出，不受同时写入或清空缓存影响。浏览器同样按整条淘汰旧记录，最多保留 500 条、约 100 万字符，单条日志始终完整显示。
+
 ### SPIFFS 配置文件
 
 | 文件 | 说明 |
 |------|------|
 | `/spiffs/global_conf.json` | SX1302 射频参数 + 网关完整配置（含 `uplink_driver` 选择） |
 | `/spiffs/eth_config.json` | 以太网 DHCP / 静态 IP |
+| `/spiffs/ntp_config.json` | NTP 服务器列表与时区；缺失时使用出厂默认（北京时间 CST-8） |
 | `/spiffs/wifi_ap.json` | WiFi AP（密码/信道/最大连接）+ STA 上行；不包含 AP SSID |
 | `/spiffs/cellular_config.json` | 4G APN / 认证信息 / 优先级 |
 | `/spiffs/mqtt_bridge_config.json` | MQTT 桥 broker / 账号 / TLS / topic |

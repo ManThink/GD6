@@ -14,7 +14,7 @@ extern "C" {
  * 完全相同的行为（零重复）。
  *
  * 契约：
- *  - domain ∈ "ethernet" | "wifi" | "lora" | "cellular" | "mqtt_bridge"
+ *  - domain ∈ "ethernet" | "wifi" | "lora" | "cellular" | "mqtt_bridge" | "ntp"
  *  - 每次调用都把 *resp_json 置为堆缓冲（调用方必须 free()，仅分配失败时为
  *    NULL），*status 置为 HTTP 风格状态码（200 / 400 / 401 / 404 / 500）。
  *  - 只要产出了响应（含错误响应）就返回 ESP_OK；连响应都分配不出才 ESP_FAIL。

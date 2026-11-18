@@ -1,8 +1,12 @@
+#include <stdio.h>
 #include <string.h>
+#include <strings.h>
 #include <stdlib.h>
 #include <stdint.h>
 #include <time.h>
 #include <sys/time.h>
+
+#include "sdkconfig.h"
 
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -592,18 +596,347 @@ bool ethernet_w5500_is_connected(void)
     return (b & (BIT_LINK_UP | BIT_GOT_IP)) == (BIT_LINK_UP | BIT_GOT_IP);
 }
 
+_Static_assert(CONFIG_LWIP_SNTP_MAX_SERVERS == NTP_SERVER_SLOTS,
+               "NTP_SERVER_SLOTS must match CONFIG_LWIP_SNTP_MAX_SERVERS");
+
+/* 对时任务与“已对时”标记。配置变更会增加代数，让正在退避的任务立刻重试。 */
+static portMUX_TYPE s_sntp_mux = portMUX_INITIALIZER_UNLOCKED;
+static StaticSemaphore_t s_sntp_lock_storage;
+static StaticSemaphore_t s_sntp_wake_storage;
+static StaticSemaphore_t s_ntp_config_lock_storage;
+static SemaphoreHandle_t s_sntp_lock;
+static SemaphoreHandle_t s_sntp_wake;
+static SemaphoreHandle_t s_ntp_config_lock;
+static bool s_sntp_synced;
+static bool s_sntp_pending;
+static uint32_t s_sntp_cfg_gen;
+/* lwIP 在 stop 后仍保留服务器名；存储必须跨越同步调用和任务退出。 */
+static char s_sntp_hosts[NTP_SERVER_SLOTS][NTP_SERVER_LEN];
+
+static void sntp_init_sync_objects(void)
+{
+    taskENTER_CRITICAL(&s_sntp_mux);
+    if (!s_sntp_lock) {
+        s_sntp_lock = xSemaphoreCreateMutexStatic(&s_sntp_lock_storage);
+    }
+    if (!s_sntp_wake) {
+        s_sntp_wake = xSemaphoreCreateBinaryStatic(&s_sntp_wake_storage);
+    }
+    if (!s_ntp_config_lock) {
+        s_ntp_config_lock = xSemaphoreCreateMutexStatic(&s_ntp_config_lock_storage);
+    }
+    taskEXIT_CRITICAL(&s_sntp_mux);
+}
+
+esp_err_t ethernet_w5500_ntp_config_begin(void)
+{
+    sntp_init_sync_objects();
+    return xSemaphoreTake(s_ntp_config_lock, portMAX_DELAY) == pdTRUE ? ESP_OK : ESP_FAIL;
+}
+
+void ethernet_w5500_ntp_config_end(void)
+{
+    xSemaphoreGive(s_ntp_config_lock);
+}
+
+static bool ntp_is_digit(char c)
+{
+    return c >= '0' && c <= '9';
+}
+
+static bool ntp_ipv4_ok(const char *s)
+{
+    int octets = 0;
+    const char *p = s;
+    if (*p == '\0') return false;
+    while (octets < 4) {
+        if (!ntp_is_digit(*p)) return false;
+        if (*p == '0' && ntp_is_digit(p[1])) return false;
+        int value = 0;
+        int digits = 0;
+        while (ntp_is_digit(*p)) {
+            value = value * 10 + (*p - '0');
+            if (value > 255) return false;
+            digits++;
+            p++;
+            if (digits > 3) return false;
+        }
+        octets++;
+        if (octets == 4) return *p == '\0';
+        if (*p != '.') return false;
+        p++;
+    }
+    return false;
+}
+
+bool ethernet_w5500_ntp_host_valid(const char *host)
+{
+    if (!host) return false;
+    size_t n = strlen(host);
+    if (n == 0 || n > 253) return false;
+
+    bool ip_chars = true;
+    for (size_t i = 0; i < n; i++) {
+        char c = host[i];
+        if (!ntp_is_digit(c) && c != '.') {
+            ip_chars = false;
+            break;
+        }
+    }
+    if (ip_chars) return ntp_ipv4_ok(host);
+
+    size_t label = 0;
+    for (size_t i = 0; i < n; i++) {
+        char c = host[i];
+        if (c == '.') {
+            if (label == 0 || label > 63) return false;
+            if (host[i - 1] == '-') return false;
+            label = 0;
+            continue;
+        }
+        bool alnum = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || ntp_is_digit(c);
+        if (!alnum && c != '-') return false;
+        if (label == 0 && c == '-') return false;
+        label++;
+        if (label > 63) return false;
+    }
+    return label > 0 && host[n - 1] != '-';
+}
+
+bool ethernet_w5500_ntp_same_host(const char *a, const char *b)
+{
+    if (!a || !b) return false;
+    return strcasecmp(a, b) == 0;
+}
+
+bool ethernet_w5500_ntp_timezone_valid(const char *timezone)
+{
+    /* POSIX 的正负号与 UTC 偏移相反；与控制台的固定偏移选项保持一致。 */
+    static const char *const supported[] = {
+        "UTC12", "UTC11", "UTC10", "UTC9:30", "UTC9", "UTC8", "UTC7",
+        "UTC6", "UTC5", "UTC4", "UTC3:30", "UTC3", "UTC2", "UTC1", "UTC0",
+        "UTC-1", "UTC-2", "UTC-3", "UTC-3:30", "UTC-4", "UTC-4:30",
+        "UTC-5", "UTC-5:30", "UTC-5:45", "UTC-6", "UTC-6:30", "UTC-7",
+        "CST-8", "UTC-8:45", "UTC-9", "UTC-9:30", "UTC-10", "UTC-10:30",
+        "UTC-11", "UTC-12", "UTC-12:45", "UTC-13", "UTC-14",
+    };
+    if (!timezone) return false;
+    for (size_t i = 0; i < sizeof(supported) / sizeof(supported[0]); i++) {
+        if (strcmp(timezone, supported[i]) == 0) return true;
+    }
+    return false;
+}
+
+esp_err_t ethernet_w5500_ntp_apply_timezone(const char *timezone)
+{
+    if (!ethernet_w5500_ntp_timezone_valid(timezone)) return ESP_ERR_INVALID_ARG;
+    if (setenv("TZ", timezone, 1) != 0) return ESP_ERR_NO_MEM;
+    tzset();
+    return ESP_OK;
+}
+
+static void ntp_apply_defaults(char hosts[][NTP_SERVER_LEN], size_t *count)
+{
+    const char *defaults[NTP_SERVER_SLOTS] = {
+        W5500_SNTP_SERVER, W5500_SNTP_BACKUP, W5500_SNTP_POOL,
+    };
+    for (size_t i = 0; i < NTP_SERVER_SLOTS; i++) {
+        size_t n = strlen(defaults[i]);
+        memcpy(hosts[i], defaults[i], n + 1);
+    }
+    *count = NTP_SERVER_SLOTS;
+}
+
+static void ntp_load_root(JSON_Value *root, char hosts[][NTP_SERVER_LEN], size_t *count)
+{
+    JSON_Object *obj = json_value_get_object(root);
+    JSON_Object *ntp = obj ? json_object_get_object(obj, "ntp") : NULL;
+    JSON_Array *arr = ntp ? json_object_get_array(ntp, "servers") : NULL;
+    size_t n = arr ? json_array_get_count(arr) : 0;
+    if (n > NTP_SERVER_SLOTS) n = NTP_SERVER_SLOTS;
+    for (size_t i = 0; i < n && *count < NTP_SERVER_SLOTS; i++) {
+        const char *server = json_array_get_string(arr, i);
+        if (!server || strlen(server) >= NTP_SERVER_LEN || !ethernet_w5500_ntp_host_valid(server)) {
+            continue;
+        }
+        bool duplicate = false;
+        for (size_t j = 0; j < *count; j++) {
+            if (ethernet_w5500_ntp_same_host(hosts[j], server)) {
+                duplicate = true;
+                break;
+            }
+        }
+        if (duplicate) continue;
+        memcpy(hosts[*count], server, strlen(server) + 1);
+        (*count)++;
+    }
+}
+
+void ethernet_w5500_ntp_load_locked(char hosts[][NTP_SERVER_LEN], size_t *count,
+                                   char timezone[NTP_TIMEZONE_LEN])
+{
+    if (count) *count = 0;
+    if (timezone) strcpy(timezone, W5500_TIMEZONE);
+    JSON_Value *root = json_parse_file(NTP_CONFIG_PATH);
+    if (!root) {
+        char backup[64];
+        snprintf(backup, sizeof(backup), "%s.bak", NTP_CONFIG_PATH);
+        root = json_parse_file(backup);
+    }
+    if (root) {
+        if (hosts && count) ntp_load_root(root, hosts, count);
+        const char *saved = json_object_dotget_string(json_value_get_object(root), "ntp.timezone");
+        if (timezone && ethernet_w5500_ntp_timezone_valid(saved)) strcpy(timezone, saved);
+        json_value_free(root);
+    }
+    if (hosts && count && *count == 0) ntp_apply_defaults(hosts, count);
+}
+
+esp_err_t ethernet_w5500_ntp_load(char hosts[][NTP_SERVER_LEN], size_t *count,
+                                 char timezone[NTP_TIMEZONE_LEN])
+{
+    esp_err_t err = ethernet_w5500_ntp_config_begin();
+    if (err != ESP_OK) return err;
+    ethernet_w5500_ntp_load_locked(hosts, count, timezone);
+    ethernet_w5500_ntp_config_end();
+    return ESP_OK;
+}
+
+esp_err_t ethernet_w5500_ntp_init_timezone(void)
+{
+    esp_err_t err = ethernet_w5500_ntp_config_begin();
+    if (err != ESP_OK) return err;
+    char timezone[NTP_TIMEZONE_LEN];
+    ethernet_w5500_ntp_load_locked(NULL, NULL, timezone);
+    err = ethernet_w5500_ntp_apply_timezone(timezone);
+    ethernet_w5500_ntp_config_end();
+    return err;
+}
+
+static void sntp_retry_task(void *arg);
+
+static void sntp_spawn(void)
+{
+    sntp_init_sync_objects();
+    bool spawn = false;
+    taskENTER_CRITICAL(&s_sntp_mux);
+    if (!s_sntp_pending) {
+        s_sntp_pending = true;
+        spawn = true;
+    }
+    taskEXIT_CRITICAL(&s_sntp_mux);
+    if (!spawn) return;
+
+    if (xTaskCreatePinnedToCore(sntp_retry_task, "sntp_retry", 6144, NULL, 4, NULL,
+                                tskNO_AFFINITY) != pdPASS) {
+        ESP_LOGE(TAG, "failed to spawn SNTP retry task");
+        taskENTER_CRITICAL(&s_sntp_mux);
+        s_sntp_pending = false;
+        taskEXIT_CRITICAL(&s_sntp_mux);
+    }
+}
+
+void ethernet_w5500_sntp_kick(void)
+{
+    bool idle = false;
+    taskENTER_CRITICAL(&s_sntp_mux);
+    idle = !s_sntp_synced && !s_sntp_pending;
+    taskEXIT_CRITICAL(&s_sntp_mux);
+    if (idle) sntp_spawn();
+}
+
+void ethernet_w5500_sntp_config_changed(void)
+{
+    sntp_init_sync_objects();
+    taskENTER_CRITICAL(&s_sntp_mux);
+    s_sntp_cfg_gen++;
+    s_sntp_synced = false;
+    taskEXIT_CRITICAL(&s_sntp_mux);
+    /* 信号量常驻；即使同步任务此时已经退出，也不会访问失效的任务句柄。 */
+    xSemaphoreGive(s_sntp_wake);
+    sntp_spawn();
+}
+
+/*
+ * 第一次拿到上行 IP 后一直重试，直到对时成功。以前只试一次，DNS 或 NTP
+ * 短暂失败会把时钟留在 1970，LoRa 报文时间戳全部失真。
+ * 控制台改了服务器会增加代数，本任务即使正在退避也会马上再用新列表对时。
+ */
+static void sntp_retry_task(void *arg)
+{
+    (void)arg;
+
+    int backoff_s = 5;
+    for (;;) {
+        uint32_t gen;
+        taskENTER_CRITICAL(&s_sntp_mux);
+        gen = s_sntp_cfg_gen;
+        taskEXIT_CRITICAL(&s_sntp_mux);
+
+        bool ok = ethernet_w5500_sntp_sync(15000) == ESP_OK;
+
+        bool stale = false;
+        bool done = false;
+        taskENTER_CRITICAL(&s_sntp_mux);
+        stale = gen != s_sntp_cfg_gen;
+        if (ok && !stale) {
+            s_sntp_synced = true;
+            s_sntp_pending = false;
+            done = true;
+        }
+        taskEXIT_CRITICAL(&s_sntp_mux);
+        if (done) vTaskDelete(NULL);
+
+        if (stale) {
+            xSemaphoreTake(s_sntp_wake, 0);
+            backoff_s = 5;
+            continue;
+        }
+
+        ESP_LOGW(TAG, "SNTP sync failed; retrying in %d s", backoff_s);
+        xSemaphoreTake(s_sntp_wake, pdMS_TO_TICKS((uint32_t)backoff_s * 1000));
+        uint32_t now_gen;
+        taskENTER_CRITICAL(&s_sntp_mux);
+        now_gen = s_sntp_cfg_gen;
+        taskEXIT_CRITICAL(&s_sntp_mux);
+        if (now_gen != gen) {
+            backoff_s = 5;
+            continue;
+        }
+        if (backoff_s < 300) backoff_s *= 2;
+    }
+}
+
 esp_err_t ethernet_w5500_sntp_sync(uint32_t timeout_ms)
 {
-    setenv("TZ", W5500_TIMEZONE, 1);
-    tzset();
+    sntp_init_sync_objects();
+    SemaphoreHandle_t lock = s_sntp_lock;
+    if (xSemaphoreTake(lock, portMAX_DELAY) != pdTRUE) return ESP_FAIL;
 
+    size_t count = 0;
+    esp_err_t err = ethernet_w5500_ntp_load(s_sntp_hosts, &count, NULL);
+    if (err != ESP_OK) {
+        xSemaphoreGive(lock);
+        return err;
+    }
+    ESP_LOGI(TAG, "SNTP servers (%u): %s %s %s", (unsigned)count,
+             count > 0 ? s_sntp_hosts[0] : "-",
+             count > 1 ? s_sntp_hosts[1] : "-",
+             count > 2 ? s_sntp_hosts[2] : "-");
+
+    /* init 只覆盖 num_of_servers 个槽位，stop 也不重置当前索引。
+     * 每次覆盖全部槽位，空槽复用主服务器，避免保留旧地址或停在空槽反复超时。 */
     esp_sntp_config_t cfg = ESP_NETIF_SNTP_DEFAULT_CONFIG_MULTIPLE(
-        3, ESP_SNTP_SERVER_LIST(W5500_SNTP_SERVER, W5500_SNTP_BACKUP, "pool.ntp.org"));
+        NTP_SERVER_SLOTS, ESP_SNTP_SERVER_LIST(NULL, NULL, NULL));
+    for (size_t i = 0; i < NTP_SERVER_SLOTS; i++) {
+        cfg.servers[i] = s_sntp_hosts[i < count ? i : 0];
+    }
     cfg.start = true;
     cfg.sync_cb = NULL;
 
-    esp_err_t err = esp_netif_sntp_init(&cfg);
+    err = esp_netif_sntp_init(&cfg);
     if (err != ESP_OK) {
+        xSemaphoreGive(lock);
         ESP_LOGE(TAG, "sntp init: %s", esp_err_to_name(err));
         return err;
     }
@@ -611,9 +944,9 @@ esp_err_t ethernet_w5500_sntp_sync(uint32_t timeout_ms)
     err = esp_netif_sntp_sync_wait(pdMS_TO_TICKS(timeout_ms));
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "SNTP sync timeout (%lu ms)", (unsigned long)timeout_ms);
-        /* Release the SNTP client + lwIP pcb so a retry from main.c's backoff
-         * task doesn't accumulate one leaked context per attempt. */
+        /* 失败也要放掉客户端和 lwIP pcb，否则重试会一次次泄漏。 */
         esp_netif_sntp_deinit();
+        xSemaphoreGive(lock);
         return ESP_ERR_TIMEOUT;
     }
 
@@ -621,10 +954,11 @@ esp_err_t ethernet_w5500_sntp_sync(uint32_t timeout_ms)
     time(&now);
     localtime_r(&now, &ti);
     char buf[64];
-    strftime(buf, sizeof(buf), "%Y-%m-%d %H:%M:%S %Z", &ti);
+    strftime(buf, sizeof(buf), "%Y-%m-%d %H:%M:%S %Z %z", &ti);
     ESP_LOGI(TAG, "SNTP synced. Local time: %s", buf);
-    /* SNTP is a one-shot here (no continuous resync), so release the client. */
+    /* 这里只对一次，不做周期重同步，用完就释放客户端。 */
     esp_netif_sntp_deinit();
+    xSemaphoreGive(lock);
     return ESP_OK;
 }
 

@@ -75,10 +75,10 @@ The SPI clock runs at 8 MHz and is configurable from 1 to 16 MHz. The SX1302's o
 
 - **LoRa packet forwarding**: Runs the standard Semtech UDP packet forwarder with uplink, downlink, and JiT downlink scheduling; it can also switch to **BasicStation** with the LNS/WSS protocol stack.
 - **Multi-uplink failover** (`src/net_route_mgr.c`): Ethernet, 4G PPP, and WiFi STA links. Ethernet has the highest priority by default; the gateway automatically falls back on failure and switches back after recovery.
-- **W5500 Ethernet**: DHCP and static-IP modes, plus SNTP time synchronization using three sources, including `ntp.aliyun.com`.
+- **W5500 Ethernet**: DHCP and static-IP modes, plus SNTP time synchronization. The default servers start with `ntp.aliyun.com` and can be changed in the console.
 - **4G cellular** (`src/cellular_4g.c`): UART PPP dial-up (start at 115200 2-wire, then hardware flow control and 921600) with a non-blocking background supervisor. SIM, registration, signal, and operator status are queried through AT commands.
 - **WiFi**: Soft-AP configuration fallback, STA uplink, and scanning.
-- **Web management interface + REST API**: Ethernet, WiFi, LoRa, and 4G configuration; real-time status; logs; file system; firmware upgrades; and user management.
+- **Web management interface + REST API**: Ethernet, WiFi, LoRa, 4G, and time-sync configuration; real-time status; logs; file system; firmware upgrades; and user management.
 - **MQTT bridge** (`src/mqtt_bridge.c`): Bidirectional UDP-to-MQTT bridge with an independent TLS connection.
 - **Remote MQTT configuration channel** (`src/remote_config.c`): A separate MQTT connection, fully isolated from the bridge, that supports remote configuration reads and writes and restart requests. RPC authentication uses the device login password.
 - **Firmware OTA** (`src/ota_update.c`): Upload firmware through the web interface, validate it (magic/SHA256), write it to the standby OTA slot, switch the boot partition, and restart using dual A/B partitions.
@@ -134,7 +134,8 @@ The SPI clock runs at 8 MHz and is configurable from 1 to 16 MHz. The SX1302's o
 │   ├── wifi_ap.json               # WiFi AP/STA configuration
 │   ├── cellular_config.json       # 4G configuration
 │   ├── mqtt_bridge_config.json    # MQTT bridge configuration
-│   └── remote_config.json         # Remote-configuration channel settings
+│   ├── remote_config.json         # Remote-configuration channel settings
+│   └── ntp_config.json            # NTP server list
 ├── scripts/
 │   ├── embed_defaults_copy.py     # Copies default data/ configs to .embed_gen/ for embedding at build time
 │   ├── build_regions.py           # Builds firmware + SPIFFS images by region
@@ -253,6 +254,7 @@ Pages include System Overview, Ethernet, WiFi, LNS/LoRa Server, Band and Radio, 
 | PUT | `/api/password` | Change the login password |
 | GET | `/api/auth/state` | Query authentication state |
 | GET/PUT | `/api/ethernet` | Ethernet configuration |
+| GET/PUT | `/api/ntp` | NTP servers (up to 3; time zone is read-only and fixed at CST-8) |
 | POST | `/api/ethernet/power` | Ethernet power control |
 | GET/PUT | `/api/wifi` · GET `/api/wifi/scan` | WiFi configuration / scan |
 | GET/PUT | `/api/lora` | LoRa gateway configuration; PUT live-restarts pkt_fwd |
@@ -271,6 +273,7 @@ Pages include System Overview, Ethernet, WiFi, LNS/LoRa Server, Band and Radio, 
 |------|-------------|
 | `/spiffs/global_conf.json` | SX1302 radio parameters and complete gateway configuration, including `uplink_driver` selection |
 | `/spiffs/eth_config.json` | Ethernet DHCP / static IP |
+| `/spiffs/ntp_config.json` | NTP server list; factory defaults are used when the file is missing |
 | `/spiffs/wifi_ap.json` | WiFi AP (password/channel/maximum connections) + STA uplink; does not contain the AP SSID |
 | `/spiffs/cellular_config.json` | 4G APN / credentials / priority |
 | `/spiffs/mqtt_bridge_config.json` | MQTT bridge broker / account / TLS / topic |

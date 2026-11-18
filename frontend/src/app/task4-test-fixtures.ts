@@ -19,6 +19,8 @@ export function createGatewayApiStub(overrides: Partial<GatewayApi> = {}): Gatew
     status: vi.fn(unavailable),
     getEthernet: vi.fn(unavailable),
     putEthernet: vi.fn(unavailable),
+    getNtp: vi.fn(unavailable),
+    putNtp: vi.fn(unavailable),
     ethernetPower: vi.fn(unavailable),
     getWifi: vi.fn(unavailable),
     putWifi: vi.fn(unavailable),

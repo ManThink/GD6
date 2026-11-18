@@ -212,6 +212,33 @@ static esp_err_t api_status_get(httpd_req_t *req)
 }
 
 
+/* ---- GET /api/ntp ---- 薄包装 ---- */
+static esp_err_t api_ntp_get(httpd_req_t *req)
+{
+    WEB_AUTH_GUARD(req);
+    char *resp = NULL; int status = 500;
+    config_rpc_get("ntp", &resp, &status);
+    if (!resp) { httpd_resp_send_500(req); return ESP_FAIL; }
+    send_json(req, resp, status);
+    free(resp);
+    return ESP_OK;
+}
+
+/* ---- PUT /api/ntp ---- 薄包装 ---- */
+static esp_err_t api_ntp_put(httpd_req_t *req)
+{
+    WEB_AUTH_GUARD(req);
+    char *body = read_body(req);
+    if (!body) { httpd_resp_send_500(req); return ESP_FAIL; }
+    char *resp = NULL; int status = 500;
+    config_rpc_set("ntp", body, &resp, &status);
+    free(body);
+    if (!resp) { httpd_resp_send_500(req); return ESP_FAIL; }
+    send_json(req, resp, status);
+    free(resp);
+    return ESP_OK;
+}
+
 /* ---- GET /api/ethernet ---- 薄包装 ---- */
 static esp_err_t api_ethernet_get(httpd_req_t *req)
 {
@@ -942,6 +969,25 @@ static const char *log_level_str(char l)
     }
 }
 
+/* 每次只序列化一条日志，避免把全部长 JSON 再复制成一个巨大的响应。 */
+static char *log_entry_json(const sys_log_entry_t *entry)
+{
+    JSON_Value *value = json_value_init_object();
+    if (!value) return NULL;
+    JSON_Object *obj = json_value_get_object(value);
+    char *result = NULL;
+    if (json_object_set_number(obj, "seq", (double)entry->seq) == JSONSuccess &&
+        json_object_set_number(obj, "ts_ms", (double)entry->ts_ms) == JSONSuccess &&
+        json_object_set_string(obj, "local_time", entry->local_time) == JSONSuccess &&
+        json_object_set_string(obj, "level", log_level_str(entry->level)) == JSONSuccess &&
+        json_object_set_string(obj, "tag", entry->tag) == JSONSuccess &&
+        json_object_set_string(obj, "msg", entry->msg) == JSONSuccess) {
+        result = json_serialize_to_string(value);
+    }
+    json_value_free(value);
+    return result;
+}
+
 /* ---- GET /api/logs?after=<seq>&max=<n> ---- */
 static esp_err_t api_logs_get(httpd_req_t *req)
 {
@@ -955,35 +1001,34 @@ static esp_err_t api_logs_get(httpd_req_t *req)
         if (m > 0 && m <= 200) max = (size_t)m;
     }
 
-    sys_log_entry_t *ents = malloc(sizeof(sys_log_entry_t) * max);
+    const sys_log_entry_t **ents = malloc(sizeof(*ents) * max);
     if (!ents) { httpd_resp_send_500(req); return ESP_FAIL; }
     uint32_t last_seq = 0;
     size_t n = sys_log_read_after(after, max, ents, &last_seq);
 
-    JSON_Value *res = json_value_init_object();
-    JSON_Object *o = json_value_get_object(res);
-    JSON_Value *arr_v = json_value_init_array();
-    JSON_Array *arr = json_value_get_array(arr_v);
-    for (size_t i = 0; i < n; i++) {
-        JSON_Value *it = json_value_init_object();
-        JSON_Object *io = json_value_get_object(it);
-        json_object_set_number(io, "seq",   (double)ents[i].seq);
-        json_object_set_number(io, "ts_ms", (double)ents[i].ts_ms);
-        json_object_set_string(io, "level", log_level_str(ents[i].level));
-        json_object_set_string(io, "tag",   ents[i].tag);
-        json_object_set_string(io, "msg",   ents[i].msg);
-        json_array_append_value(arr, it);
+    httpd_resp_set_type(req, "application/json");
+    esp_err_t err = httpd_resp_send_chunk(req, "{\"entries\":[", strlen("{\"entries\":["));
+    size_t bytes = 0;
+    for (size_t i = 0; i < n && err == ESP_OK; i++) {
+        /* 分页只在日志边界停止；即使首条超过页面预算，也完整发送。 */
+        if (i && bytes + ents[i]->msg_len > 128 * 1024) break;
+        char *js = log_entry_json(ents[i]);
+        if (!js) { err = ESP_ERR_NO_MEM; break; }
+        if (i) err = httpd_resp_send_chunk(req, ",", 1);
+        if (err == ESP_OK) err = httpd_resp_send_chunk(req, js, strlen(js));
+        json_free_serialized_string(js);
+        bytes += ents[i]->msg_len;
+        last_seq = ents[i]->seq;
     }
+    if (err == ESP_OK) {
+        char tail[48];
+        int len = snprintf(tail, sizeof(tail), "],\"last_seq\":%lu}", (unsigned long)last_seq);
+        err = httpd_resp_send_chunk(req, tail, len);
+    }
+    if (err == ESP_OK) err = httpd_resp_send_chunk(req, NULL, 0);
+    sys_log_release(ents, n);
     free(ents);
-    json_object_set_value(o, "entries", arr_v);
-    json_object_set_number(o, "last_seq", (double)last_seq);
-
-    char *js = json_serialize_to_string(res);
-    json_value_free(res);
-    if (!js) { httpd_resp_send_500(req); return ESP_FAIL; }
-    send_json(req, js, 200);
-    json_free_serialized_string(js);
-    return ESP_OK;
+    return err;
 }
 
 /* ---- DELETE /api/logs ---- */
@@ -1003,21 +1048,25 @@ static esp_err_t api_logs_download_get(httpd_req_t *req)
     httpd_resp_set_hdr(req, "Content-Disposition", "attachment; filename=system-logs.txt");
 
     size_t cap = 200;
-    sys_log_entry_t *ents = malloc(sizeof(sys_log_entry_t) * cap);
+    const sys_log_entry_t **ents = malloc(sizeof(*ents) * cap);
     if (!ents) { httpd_resp_send_500(req); return ESP_FAIL; }
     uint32_t last_seq = 0;
     size_t n = sys_log_read_after(0, cap, ents, &last_seq);
-    char line[300];
-    for (size_t i = 0; i < n; i++) {
-        int len = snprintf(line, sizeof(line), "%lld [%s] %s: %s\n",
-                           (long long)ents[i].ts_ms, log_level_str(ents[i].level),
-                           ents[i].tag, ents[i].msg);
-        if (len >= (int)sizeof(line)) len = sizeof(line) - 1;  /* clamp: snprintf returns would-be length */
-        if (len > 0) httpd_resp_send_chunk(req, line, len);
+    esp_err_t err = ESP_OK;
+    for (size_t i = 0; i < n && err == ESP_OK; i++) {
+        char prefix[128];
+        int len = snprintf(prefix, sizeof(prefix), "%s%s%s%lld [%s] %s: ",
+                           ents[i]->local_time[0] ? "[" : "", ents[i]->local_time,
+                           ents[i]->local_time[0] ? "] " : "",
+                           (long long)ents[i]->ts_ms, log_level_str(ents[i]->level), ents[i]->tag);
+        err = httpd_resp_send_chunk(req, prefix, len);
+        if (err == ESP_OK) err = httpd_resp_send_chunk(req, ents[i]->msg, ents[i]->msg_len);
+        if (err == ESP_OK) err = httpd_resp_send_chunk(req, "\n", 1);
     }
+    if (err == ESP_OK) err = httpd_resp_send_chunk(req, NULL, 0);
+    sys_log_release(ents, n);
     free(ents);
-    httpd_resp_send_chunk(req, NULL, 0);
-    return ESP_OK;
+    return err;
 }
 
 /* ---- GET /api/fs ---- 列出 /spiffs 文件与用量 ---- */
@@ -1262,7 +1311,7 @@ esp_err_t web_server_start(void)
     /* MQTT bridge 配置会在请求处理链中同步 stop/start；ESP-IDF 默认的
      * 4096 字节栈无法容纳配置副本、JSON 处理和 MQTT client 初始化调用链。 */
     cfg.stack_size       = 8192;
-    cfg.max_uri_handlers = 40;
+    cfg.max_uri_handlers = 42;
     cfg.uri_match_fn     = httpd_uri_match_wildcard;
     /* Keep httpd's default max_open_sockets (7); CONFIG_LWIP_MAX_SOCKETS=16
      * leaves room for pkt_fwd (2 UDP) + mqtt_bridge (2 UDP + 1 TCP) alongside
@@ -1279,6 +1328,8 @@ esp_err_t web_server_start(void)
 
     /* Register API handlers */
     register_handler(s_server, "/api/status",   HTTP_GET,  api_status_get);
+    register_handler(s_server, "/api/ntp",      HTTP_GET,  api_ntp_get);
+    register_handler(s_server, "/api/ntp",      HTTP_PUT,  api_ntp_put);
     register_handler(s_server, "/api/ethernet", HTTP_GET,  api_ethernet_get);
     register_handler(s_server, "/api/ethernet", HTTP_PUT,  api_ethernet_put);
     register_handler(s_server, "/api/ethernet/power", HTTP_POST, api_ethernet_power_post);

@@ -7,6 +7,7 @@ export interface ApiFixtureState { calls: ApiCall[]; firmwareUploadOk: boolean; 
 export const API_ROUTE_CONTRACT = [
   ['POST', '/api/login'], ['POST', '/api/logout'], ['GET', '/api/auth/state'], ['PUT', '/api/password'],
   ['GET', '/api/status'], ['GET', '/api/ethernet'], ['PUT', '/api/ethernet'], ['POST', '/api/ethernet/power'],
+  ['GET', '/api/ntp'], ['PUT', '/api/ntp'],
   ['GET', '/api/wifi'], ['PUT', '/api/wifi'], ['GET', '/api/wifi/scan'], ['GET', '/api/lora'], ['PUT', '/api/lora'],
   ['GET', '/api/station'], ['PUT', '/api/station'], ['GET', '/api/cellular'], ['PUT', '/api/cellular'], ['GET', '/api/cellular/status'],
   ['GET', '/api/mqtt_bridge'], ['PUT', '/api/mqtt_bridge'], ['GET', '/api/mqtt_bridge/status'],
@@ -53,6 +54,7 @@ export async function installApiFixture(page: Page, options: ApiFixtureOptions =
       chan_radios: [0, 0, 0, 0, 1, 1, 1, 1], uplink_driver: 'pktfwd',
     },
     ethernet: { is_dhcp: true, static_ip: '192.168.1.50', static_netmask: '255.255.255.0', static_gateway: '192.168.1.1', static_dns_main: '223.5.5.5', static_dns_backup: '114.114.114.114', power_on: true },
+    ntp: { servers: ['ntp.aliyun.com', 'cn.pool.ntp.org', 'pool.ntp.org'], timezone: 'CST-8' },
     wifi: { enabled: true, ssid: 'GD6-5A53012A00000288', channel: 1, max_connections: 4, password_set: true, sta: { enabled: false, ssid: '', password_set: false } },
     cellular: { enabled: true, apn: 'cmnet', username: '', password_set: false, pin_set: false, priority: 'backup' },
     bridge: { enabled: true, broker_uri: 'mqtt://thinklink.manthink.cn:1883', client_id: '', username: 'mzwl', password_set: true, qos_up: 0, qos_dn: 0, keepalive: 60, clean_session: true, tls: { use_bundle: true, client_auth: false, ca_present: false, cert_present: false, key_present: false }, local_port_up: 1700, local_port_dn: 1701 },
@@ -92,6 +94,14 @@ export async function installApiFixture(page: Page, options: ApiFixtureOptions =
       if (body?.action === 'off') db.ethernet.power_on = false;
       return json({ power_on: body?.action === 'cycle' ? true : db.ethernet.power_on });
     }
+    if (key === 'GET /api/ntp') return json(clone(db.ntp));
+    if (key === 'PUT /api/ntp') {
+      if (typeof body.timezone === 'string') db.ntp.timezone = body.timezone;
+      if (Array.isArray(body?.servers)) {
+        db.ntp.servers = body.servers.filter((item): item is string => typeof item === 'string');
+      }
+      return json({ applied: true });
+    }
     if (key === 'GET /api/wifi') return json(clone(db.wifi));
     if (key === 'PUT /api/wifi') { Object.assign(db.wifi, body); return json({ applied: true }); }
     if (key === 'GET /api/wifi/scan') return json({ networks: [
@@ -113,7 +123,7 @@ export async function installApiFixture(page: Page, options: ApiFixtureOptions =
     if (key === 'GET /api/remote_config/status') return json({ enabled: false, broker_connected: false, broker_uri: '', last_disconnect_reason: '', uptime_s: 0, rx_request_count: 0, tx_response_count: 0, auth_fail_count: 0, last_request_ms: 0, last_op: '' });
     if (/^\/api\/(?:mqtt_bridge|remote_config)\/cert$/.test(url.pathname)) return json(method === 'DELETE' ? { deleted: true } : { uploaded: true });
     if (key === 'POST /api/restart') return json(body?.type === 'system' ? { restarting: true } : { restarted: true });
-    if (key === 'GET /api/logs') return json({ entries: [{ seq: 1, ts_ms: 8452000, level: 'INFO', tag: 'pkt_fwd', msg: 'JSON up: rxpk' }], last_seq: 1 });
+    if (key === 'GET /api/logs') return json({ entries: [{ seq: 1, ts_ms: 8452000, local_time: '2026-11-18 14:21:24.123 +0800', level: 'INFO', tag: 'pkt_fwd', msg: 'JSON up: rxpk' }], last_seq: 1 });
     if (key === 'DELETE /api/logs') return json({ ok: true });
     if (key === 'GET /api/logs/download') return route.fulfill({ status: 200, contentType: 'text/plain', body: 'fixture logs\n' });
     if (key === 'GET /api/fs') return json({ total: 2424832, used: 431104, free: 1993728, files: [{ path: 'web/index.html', size: 118234 }, { path: 'global_conf.json', size: 4210 }] });

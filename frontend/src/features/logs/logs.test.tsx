@@ -70,6 +70,19 @@ describe('LogsPage', () => {
     vi.unstubAllGlobals();
   });
 
+  it('显示网关记录的本地时间，兼容未对时和旧固件的启动时间', async () => {
+    const localTime = '2026-11-18 14:21:24.123 +0800';
+    const logs = vi.fn(async () => ({
+      entries: [{ ...FIRST, local_time: localTime }, { ...SECOND, local_time: '' }, entry(3, 'INFO', 'web', 'legacy')],
+      last_seq: 3,
+    }));
+    renderPage(apiFor({ logs }));
+    const timestamp = await screen.findByText(localTime);
+    expect(timestamp).toHaveAttribute('title', '8465.001 s');
+    expect(screen.getByText('8465.002')).toBeInTheDocument();
+    expect(screen.getByText('8465.003')).toBeInTheDocument();
+  });
+
   it('初始加载后每两秒增量轮询，并用 last_seq 推进 after', async () => {
     vi.useFakeTimers();
     const logs = vi.fn()

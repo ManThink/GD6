@@ -398,6 +398,117 @@ esp_err_t config_rpc_restart(const char *type, char **resp, int *status, bool *r
     return respond_err(resp, status, 400, "unknown type");
 }
 
+/* ===== ntp ===== */
+
+static esp_err_t cr_ntp_get(char **resp, int *status)
+{
+    char hosts[NTP_SERVER_SLOTS][NTP_SERVER_LEN];
+    char timezone[NTP_TIMEZONE_LEN];
+    size_t count = 0;
+    if (ethernet_w5500_ntp_load(hosts, &count, timezone) != ESP_OK) {
+        return respond_err(resp, status, 500, "ntp config lock failed");
+    }
+
+    JSON_Value *res = json_value_init_object();
+    if (!res) return respond_err(resp, status, 500, "oom");
+    JSON_Object *obj = json_value_get_object(res);
+    JSON_Value *arr_v = json_value_init_array();
+    JSON_Array *arr = json_value_get_array(arr_v);
+    for (size_t i = 0; i < count; i++) json_array_append_string(arr, hosts[i]);
+    json_object_set_value(obj, "servers", arr_v);
+    json_object_set_string(obj, "timezone", timezone);
+    return respond(resp, status, 200, res);
+}
+
+static esp_err_t cr_ntp_set(const char *body, char **resp, int *status)
+{
+    JSON_Value *in = json_parse_string(body);
+    if (!in) return respond_err(resp, status, 400, "Invalid JSON");
+    JSON_Object *j = json_value_get_object(in);
+    JSON_Value *servers_v = j ? json_object_get_value(j, "servers") : NULL;
+    if (!servers_v || json_value_get_type(servers_v) != JSONArray) {
+        json_value_free(in);
+        return respond_err(resp, status, 400, "servers must be an array of 1 to 3 hosts");
+    }
+
+    JSON_Value *timezone_v = json_object_get_value(j, "timezone");
+    const char *timezone_in = json_value_get_string(timezone_v);
+    if (timezone_v && !ethernet_w5500_ntp_timezone_valid(timezone_in)) {
+        json_value_free(in);
+        return respond_err(resp, status, 400, "invalid timezone");
+    }
+    char timezone[NTP_TIMEZONE_LEN] = {0};
+    if (timezone_in) strcpy(timezone, timezone_in);
+
+    JSON_Array *arr = json_value_get_array(servers_v);
+    size_t n = json_array_get_count(arr);
+    if (n < 1 || n > NTP_SERVER_SLOTS) {
+        json_value_free(in);
+        return respond_err(resp, status, 400, "servers must be an array of 1 to 3 hosts");
+    }
+
+    char hosts[NTP_SERVER_SLOTS][NTP_SERVER_LEN];
+    for (size_t i = 0; i < n; i++) {
+        const char *server = json_array_get_string(arr, i);
+        if (!server || strlen(server) >= NTP_SERVER_LEN || !ethernet_w5500_ntp_host_valid(server)) {
+            json_value_free(in);
+            return respond_err(resp, status, 400, "invalid ntp server");
+        }
+        for (size_t k = 0; k < i; k++) {
+            if (ethernet_w5500_ntp_same_host(hosts[k], server)) {
+                json_value_free(in);
+                return respond_err(resp, status, 400, "duplicate ntp server");
+            }
+        }
+        memcpy(hosts[i], server, strlen(server) + 1);
+    }
+    json_value_free(in);
+
+    JSON_Value *out = json_value_init_object();
+    JSON_Value *ntp_v = json_value_init_object();
+    JSON_Value *out_arr_v = json_value_init_array();
+    if (!out || !ntp_v || !out_arr_v) {
+        if (out) json_value_free(out);
+        if (ntp_v) json_value_free(ntp_v);
+        if (out_arr_v) json_value_free(out_arr_v);
+        return respond_err(resp, status, 500, "oom");
+    }
+    JSON_Object *obj = json_value_get_object(out);
+    JSON_Object *ntp = json_value_get_object(ntp_v);
+    JSON_Array *out_arr = json_value_get_array(out_arr_v);
+    for (size_t i = 0; i < n; i++) json_array_append_string(out_arr, hosts[i]);
+    json_object_set_value(ntp, "servers", out_arr_v);
+    json_object_set_value(obj, "ntp", ntp_v);
+
+    if (ethernet_w5500_ntp_config_begin() != ESP_OK) {
+        json_value_free(out);
+        return respond_err(resp, status, 500, "ntp config lock failed");
+    }
+    /* 兼容旧客户端只更新服务器：在同一事务内读取并保留已保存时区。 */
+    if (!timezone[0]) ethernet_w5500_ntp_load_locked(NULL, NULL, timezone);
+    JSON_Status written = json_object_set_string(ntp, "timezone", timezone);
+    if (written == JSONSuccess) written = json_serialize_to_file_checked(out, NTP_CONFIG_PATH);
+    esp_err_t applied = ESP_OK;
+    if (written == JSONSuccess) {
+        applied = ethernet_w5500_ntp_apply_timezone(timezone);
+        ethernet_w5500_sntp_config_changed();
+    }
+    ethernet_w5500_ntp_config_end();
+    json_value_free(out);
+    if (written != JSONSuccess) {
+        ESP_LOGE(TAG, "set ntp: write failed");
+        return respond_err(resp, status, 500, "write failed");
+    }
+    if (applied != ESP_OK) {
+        return respond_err(resp, status, 500, "config saved but timezone apply failed");
+    }
+
+    JSON_Value *ok = json_value_init_object();
+    if (!ok) return respond_err(resp, status, 500, "oom");
+    json_object_set_boolean(json_value_get_object(ok), "applied", true);
+    return respond(resp, status, 200, ok);
+}
+
 /* ===== ethernet ===== */
 
 static esp_err_t cr_eth_get(char **resp, int *status)
@@ -1599,6 +1710,7 @@ json_failure:
 esp_err_t config_rpc_get(const char *domain, char **resp, int *status)
 {
     if (!domain) return respond_err(resp, status, 400, "missing domain");
+    if (strcmp(domain, "ntp") == 0) return cr_ntp_get(resp, status);
     if (strcmp(domain, "ethernet") == 0) {
         esp_err_t lock_err = ethernet_w5500_operation_begin();
         if (lock_err != ESP_OK) {
@@ -1624,6 +1736,7 @@ esp_err_t config_rpc_set(const char *domain, const char *body_json, char **resp,
 {
     if (!domain) return respond_err(resp, status, 400, "missing domain");
     if (!body_json) return respond_err(resp, status, 400, "missing body");
+    if (strcmp(domain, "ntp") == 0) return cr_ntp_set(body_json, resp, status);
     if (strcmp(domain, "ethernet") == 0) {
         esp_err_t lock_err = ethernet_w5500_operation_begin();
         if (lock_err != ESP_OK) {

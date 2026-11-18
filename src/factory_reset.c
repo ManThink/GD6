@@ -43,6 +43,8 @@ extern const uint8_t mqtt_bridge_start[]     asm("_binary_mqtt_bridge_config_jso
 extern const uint8_t mqtt_bridge_end[]       asm("_binary_mqtt_bridge_config_json_end");
 extern const uint8_t remote_cfg_def_start[]  asm("_binary_remote_config_json_start");
 extern const uint8_t remote_cfg_def_end[]    asm("_binary_remote_config_json_end");
+extern const uint8_t ntp_config_start[]      asm("_binary_ntp_config_json_start");
+extern const uint8_t ntp_config_end[]        asm("_binary_ntp_config_json_end");
 
 typedef struct {
     const char    *path;
@@ -50,7 +52,8 @@ typedef struct {
     const uint8_t *end;
 } embedded_cfg_t;
 
-/* 新增配置文件时只改这张表 + platformio.ini 的 board_build.embed_files。 */
+/* 新增配置文件时同步改这张表、platformio.ini embed_files、
+ * src/CMakeLists.txt EMBED_FILES、scripts/embed_defaults_copy.py。 */
 static const embedded_cfg_t k_cfgs[] = {
     { "/spiffs/global_conf.json",        global_conf_start,     global_conf_end     },
     { "/spiffs/wifi_ap.json",            wifi_ap_start,         wifi_ap_end         },
@@ -58,6 +61,7 @@ static const embedded_cfg_t k_cfgs[] = {
     { "/spiffs/cellular_config.json",    cellular_config_start, cellular_config_end },
     { "/spiffs/mqtt_bridge_config.json", mqtt_bridge_start,     mqtt_bridge_end     },
     { "/spiffs/remote_config.json",      remote_cfg_def_start,  remote_cfg_def_end  },
+    { "/spiffs/ntp_config.json",         ntp_config_start,      ntp_config_end      },
 };
 
 static TaskHandle_t s_worker;

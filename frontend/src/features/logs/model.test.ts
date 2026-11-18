@@ -35,6 +35,15 @@ describe('日志模型', () => {
     expect(mergeLogEntries(ENTRIES, [], 2)).toEqual(ENTRIES.slice(1));
   });
 
+  it('大日志按整条淘汰，单条完整 JSON 不被字符预算截断', () => {
+    const msg = `JSON up: ${JSON.stringify({ data: 'A'.repeat(600_000), tail: '完整结束' })}`;
+    const first = { ...ENTRIES[0]!, msg };
+    const second = { ...ENTRIES[1]!, msg };
+    expect(mergeLogEntries([first], [second])).toEqual([second]);
+    const oversized = { ...first, msg: 'A'.repeat(1_100_000) };
+    expect(mergeLogEntries([], [oversized])).toEqual([oversized]);
+  });
+
   it('非正数、NaN 和小于 1 的 limit 返回空数组，非整数 limit 向下取整', () => {
     expect(mergeLogEntries(ENTRIES, [], 0)).toEqual([]);
     expect(mergeLogEntries(ENTRIES, [], -1)).toEqual([]);

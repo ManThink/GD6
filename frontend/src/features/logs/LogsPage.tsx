@@ -139,7 +139,9 @@ function LogViewportContent({
   if (entries.length === 0) return <div className="logs-state" role="status">{t('logs.empty')}</div>;
   return entries.map((item) => (
     <div className="logs-line" key={item.seq}>
-      <span className="logs-timestamp">{formatLogTimestamp(item.ts_ms)}</span>
+      <span className="logs-timestamp" title={`${formatLogTimestamp(item.ts_ms)} s`}>
+        {item.local_time || formatLogTimestamp(item.ts_ms)}
+      </span>
       <span className={`logs-level logs-level-${item.level}`}>{item.level}</span>
       <span className="logs-message"><span className="logs-tag">[{item.tag}]</span> {item.msg}</span>
     </div>

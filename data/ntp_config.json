@@ -1,0 +1,10 @@
+{
+  "ntp": {
+    "timezone": "CST-8",
+        "servers": [
+            "ntp.aliyun.com",
+            "cn.pool.ntp.org",
+            "pool.ntp.org"
+        ]
+    }
+}

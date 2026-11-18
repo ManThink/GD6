@@ -61,7 +61,7 @@ describe('App', () => {
     expect(document.querySelector('.wifi-page')).toBeInTheDocument();
   });
 
-  it('maps all twelve typed routes to their feature pages with one hashchange listener', async () => {
+  it('maps all thirteen typed routes to their feature pages with one hashchange listener', async () => {
     const addEventListener = vi.spyOn(window, 'addEventListener');
     setHash('#/overview');
     render(<App api={authenticatedApi()} />);
@@ -74,6 +74,7 @@ describe('App', () => {
       ethernet: '.ethernet-page',
       wifi: '.wifi-page',
       cellular: '.cellular-page',
+      ntp: '.ntp-page',
       logs: '.logs-page',
       firmware: '.firmware-page',
       files: '.files-page',

@@ -1,4 +1,5 @@
 import { expect, test, type Page } from '@playwright/test';
+import { readFile } from 'node:fs/promises';
 
 import { installApiFixture, type ApiFixtureState } from './api-fixture';
 
@@ -6,7 +7,8 @@ const routes = [
   ['overview', '概览', '.overview-page .wc-quick'], ['lns', 'LoRaWAN NS', '#lns-vendor'],
   ['radio', '无线参数', '#radio-plan'], ['netstatus', '网络状态', '.interface-card'],
   ['ethernet', '有线网口 Ethernet', '.network-config-page .wc-seg'], ['wifi', 'Wi-Fi', '[role="group"][aria-label="模式"]'],
-  ['cellular', '蜂窝 Cellular', '[data-testid="cellular-primary-row"]'], ['logs', '系统日志', '[role="log"]'],
+  ['cellular', '蜂窝 Cellular', '[data-testid="cellular-primary-row"]'], ['ntp', '时间同步', '#ntp-server-0'],
+  ['logs', '系统日志', '[role="log"]'],
   ['firmware', '固件升级', '[data-testid="upload-input"]'], ['files', '文件系统', '#files-prefix'],
   ['users', '用户安全', '#users-current'], ['remote', '远程配置', '#remote-broker'],
 ] as const;
@@ -222,6 +224,49 @@ test('Wi-Fi 扫描仅在客户端模式出现', async ({ page }, testInfo) => {
   await capture(page, testInfo.outputPath('wifi.png'));
 });
 
+test('网页和下载完整保留长 JSON 及中文结尾', async ({ page }) => {
+  const msg = `JSON up: ${JSON.stringify({ data: 'A'.repeat(12_000), tail: '完整 JSON 结束', escaped: '"\\\n' })}`;
+  const body = `[2026-11-18 14:21:24.123 +0800] 12345 [INFO] pktfwd: ${msg}\n`;
+  await page.route(/\/api\/logs(?:\/download)?(?:\?.*)?$/, async (route) => {
+    if (new URL(route.request().url()).pathname.endsWith('/download')) {
+      await route.fulfill({ status: 200, contentType: 'text/plain; charset=utf-8', body });
+    } else {
+      await route.fulfill({ json: {
+        entries: [{ seq: 1, ts_ms: 12345, local_time: '2026-11-18 14:21:24.123 +0800', level: 'INFO', tag: 'pktfwd', msg }],
+        last_seq: 1,
+      } });
+    }
+  });
+  await login(page);
+  await page.goto('/#/logs');
+  await expect(page.locator('.logs-message')).toHaveText(`[pktfwd] ${msg}`);
+  const downloadEvent = page.waitForEvent('download');
+  await page.getByRole('button', { name: '下载' }).click();
+  const download = await downloadEvent;
+  const path = await download.path();
+  expect(path).not.toBeNull();
+  expect(await readFile(path!, 'utf8')).toBe(body);
+});
+
+test('本地日志时间在桌面和手机宽度完整显示', async ({ page }, testInfo) => {
+  await login(page);
+  await page.goto('/#/logs');
+  const timestamp = page.getByText('2026-11-18 14:21:24.123 +0800');
+  await expect(timestamp).toBeVisible();
+  await expect(timestamp).toHaveAttribute('title', '8452.000 s');
+  for (const width of [1440, 390]) {
+    await page.setViewportSize({ width, height: 900 });
+    const bounds = await timestamp.boundingBox();
+    expect(bounds).not.toBeNull();
+    expect(bounds!.x).toBeGreaterThanOrEqual(0);
+    expect(bounds!.x + bounds!.width).toBeLessThanOrEqual(width);
+    expect(await timestamp.evaluate((element) => element.scrollWidth <= element.clientWidth)).toBe(true);
+    const viewport = page.getByRole('log');
+    expect(await viewport.evaluate((element) => element.scrollWidth <= element.clientWidth)).toBe(true);
+    await capture(page, testInfo.outputPath(`logs-local-time-${width}.png`));
+  }
+});
+
 test('蜂窝首行保持紧凑且日志控制完整', async ({ page }) => {
   await login(page);
   await page.goto('/#/cellular');
@@ -299,7 +344,7 @@ test('四种语言切换无缺失键标记', async ({ page }) => {
   }
 });
 
-test('登录并逐页显示 12 个具名路由', async ({ page }, testInfo) => {
+test('登录并逐页显示 13 个具名路由', async ({ page }, testInfo) => {
   await page.goto('/');
   await capture(page, testInfo.outputPath('login.png'));
   await page.getByLabel('访问密码').fill('wifi!0804');

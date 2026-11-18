@@ -5,6 +5,9 @@
 #include <stdlib.h>
 #include <stdarg.h>
 #include <stdint.h>
+#include <stdbool.h>
+#include <time.h>
+#include <sys/time.h>
 
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
@@ -12,13 +15,54 @@
 #include "esp_log.h"
 
 #define SYS_LOG_CAPACITY 200
+/* 只按整条日志淘汰；可容纳转发器约 140 KiB 的最大批量 JSON。 */
+#define SYS_LOG_BYTE_BUDGET (512 * 1024)
 
-static sys_log_entry_t  *s_buf;        /* ring of SYS_LOG_CAPACITY */
+typedef struct {
+    sys_log_entry_t entry;            /* 放在首成员，快照指针可还原所属记录 */
+    size_t refs;
+    size_t bytes;
+    char text[];
+} sys_log_record_t;
+
+static sys_log_record_t **s_buf;
 static size_t            s_head;       /* next write index */
 static size_t            s_count;      /* valid entries */
+static size_t            s_bytes;
 static uint32_t          s_seq;        /* last assigned seq */
 static SemaphoreHandle_t s_mtx;
 static vprintf_like_t    s_orig_vprintf;
+
+/* 与上行时间戳采用相同的有效时钟下限；不把启动后的 1970 年时间当作真实日期。 */
+#define SYS_LOG_VALID_EPOCH 1577836800LL
+
+static void format_local_time(char out[SYS_LOG_LOCAL_TIME_LEN])
+{
+    struct timeval now;
+    struct tm local;
+    out[0] = '\0';
+    if (gettimeofday(&now, NULL) != 0 || now.tv_sec < SYS_LOG_VALID_EPOCH) return;
+    if (!localtime_r(&now.tv_sec, &local)) return;
+    size_t n = strftime(out, SYS_LOG_LOCAL_TIME_LEN, "%Y-%m-%d %H:%M:%S", &local);
+    if (!n) { out[0] = '\0'; return; }
+    int written = snprintf(out + n, SYS_LOG_LOCAL_TIME_LEN - n, ".%03ld ", (long)(now.tv_usec / 1000));
+    if (written < 0 || (size_t)written >= SYS_LOG_LOCAL_TIME_LEN - n) {
+        out[0] = '\0';
+        return;
+    }
+    n += (size_t)written;
+    if (!strftime(out + n, SYS_LOG_LOCAL_TIME_LEN - n, "%z", &local)) out[0] = '\0';
+}
+
+/* 直接调用原日志输出，避免前缀再次进入 esp_log 钩子。 */
+static int original_printf(const char *fmt, ...)
+{
+    va_list args;
+    va_start(args, fmt);
+    int result = s_orig_vprintf ? s_orig_vprintf(fmt, args) : 0;
+    va_end(args);
+    return result;
+}
 
 /* 原地剥除 ANSI 颜色转义 (\033[...m)。 */
 static void strip_ansi(char *s)
@@ -64,17 +108,24 @@ static void parse_line(char *line, sys_log_entry_t *e)
             p = colon + 2;
         }
     }
-    strncpy(e->msg, p, sizeof(e->msg) - 1);
-    e->msg[sizeof(e->msg) - 1] = '\0';
+    e->msg = p;
+    e->msg_len = strlen(p);
 }
 
-/* 调用方须持有 s_mtx。分配序号并写入环形缓冲。 */
-static void ring_insert_locked(sys_log_entry_t *e)
+/* 以下记录生命周期操作均在 s_mtx 内；慢速下载只持引用，不阻塞写入。 */
+static void record_release_locked(sys_log_record_t *record)
 {
-    e->seq = ++s_seq;
-    s_buf[s_head] = *e;
-    s_head = (s_head + 1) % SYS_LOG_CAPACITY;
-    if (s_count < SYS_LOG_CAPACITY) s_count++;
+    if (--record->refs == 0) heap_caps_free(record);
+}
+
+static void ring_evict_locked(void)
+{
+    size_t oldest = (s_head + SYS_LOG_CAPACITY - s_count) % SYS_LOG_CAPACITY;
+    sys_log_record_t *record = s_buf[oldest];
+    s_bytes -= record->bytes;
+    s_buf[oldest] = NULL;
+    s_count--;
+    record_release_locked(record);
 }
 
 /* 由行首前缀推断级别（pktfwd 行如 "ERROR: ...", "WARNING: ...", "INFO: ..."）。 */
@@ -86,69 +137,115 @@ static char pktfwd_level(const char *s)
     return 'I';
 }
 
+static void capture_line_locked(const char *line, size_t len, bool esp_log,
+                                int64_t ts, const char *local_time)
+{
+    while (len && (line[len - 1] == '\n' || line[len - 1] == '\r')) len--;
+    if (!len || len + 1 > SYS_LOG_BYTE_BUDGET - sizeof(sys_log_record_t)) return;
+    size_t bytes = sizeof(sys_log_record_t) + len + 1;
+    sys_log_record_t *record = heap_caps_malloc(bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!record) return; /* 内存不足时整条丢弃，不生成残缺 JSON，也不挤占内部任务堆。 */
+    memset(&record->entry, 0, sizeof(record->entry));
+    record->refs = 1;
+    record->bytes = bytes;
+    memcpy(record->text, line, len);
+    record->text[len] = '\0';
+    strip_ansi(record->text);
+    sys_log_entry_t *e = &record->entry;
+    if (esp_log) {
+        parse_line(record->text, e);
+    } else {
+        e->level = pktfwd_level(record->text);
+        strcpy(e->tag, "pktfwd");
+        e->ts_ms = ts;
+        e->msg = record->text;
+        e->msg_len = strlen(e->msg);
+    }
+    if (!e->msg_len) { heap_caps_free(record); return; }
+    strcpy(e->local_time, local_time);
+    /* 新记录完整就绪后才淘汰旧记录，分配失败不能先清掉已有日志。 */
+    while (s_count && (s_count == SYS_LOG_CAPACITY || s_bytes + bytes > SYS_LOG_BYTE_BUDGET)) {
+        ring_evict_locked();
+    }
+    e->seq = ++s_seq;
+    s_buf[s_head] = record;
+    s_head = (s_head + 1) % SYS_LOG_CAPACITY;
+    s_count++;
+    s_bytes += bytes;
+}
+
+static void capture_text_locked(const char *text, bool esp_log, const char *local_time)
+{
+    if (esp_log) {
+        capture_line_locked(text, strlen(text), true, 0, local_time);
+        return;
+    }
+    int64_t ts = (int64_t)esp_log_timestamp();
+    for (const char *seg = text; *seg; ) {
+        const char *nl = strchr(seg, '\n');
+        capture_line_locked(seg, nl ? (size_t)(nl - seg) : strlen(seg), false, ts, local_time);
+        if (!nl) break;
+        seg = nl + 1;
+    }
+}
+
+static void capture_format_locked(const char *fmt, va_list args, bool esp_log, const char *local_time)
+{
+    va_list measure;
+    va_copy(measure, args);
+    int len = vsnprintf(NULL, 0, fmt, measure);
+    va_end(measure);
+    if (len <= 0 || (size_t)len >= SYS_LOG_BYTE_BUDGET) return;
+    char *text = heap_caps_malloc((size_t)len + 1, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!text) return;
+    if (vsnprintf(text, (size_t)len + 1, fmt, args) == len) {
+        capture_text_locked(text, esp_log, local_time);
+    }
+    heap_caps_free(text);
+}
+
 static int sys_log_vprintf(const char *fmt, va_list args)
 {
-    /* 先透传到 UART（用 va_list 副本，原 args 给原始 vprintf）。 */
+    char local_time[SYS_LOG_LOCAL_TIME_LEN];
+    format_local_time(local_time);
+    /* 保留原始全文与启动毫秒数。stdout 的递归锁避免多任务的前缀和正文交错；
+     * 输出完成后才取环形缓冲锁，不把 UART 等待放进缓冲临界区。 */
     va_list ap2;
     va_copy(ap2, args);
+    flockfile(stdout);
+    int prefix_len = local_time[0] ? original_printf("[%s] ", local_time) : 0;
     int ret = s_orig_vprintf ? s_orig_vprintf(fmt, args) : 0;
+    funlockfile(stdout);
 
     if (s_buf && s_mtx) {
-        /* 钩子跑在任意任务栈上（含 2304B 的 sys_evt），不能在栈帧里放大缓冲。
-         * 拿不到锁就丢弃该行的缓冲副本（不阻塞 UART 路径），拿到锁后用锁保护的
-         * 静态缓冲复用，避免 ~500B 栈占用导致小栈任务溢出。 */
+        /* 钩子可能运行在小栈任务上，正文仅在 PSRAM 中分配。
+         * 拿不到锁则丢弃整条缓存副本，不影响串口全文输出。 */
         if (xSemaphoreTake(s_mtx, 0) == pdTRUE) {
-            static char            tmp[256];
-            static sys_log_entry_t e;
-            int len = vsnprintf(tmp, sizeof(tmp), fmt, ap2);
-            if (len > 0) {
-                strip_ansi(tmp);
-                memset(&e, 0, sizeof(e));
-                parse_line(tmp, &e);
-                if (e.msg[0]) ring_insert_locked(&e);
-            }
+            capture_format_locked(fmt, ap2, true, local_time);
             xSemaphoreGive(s_mtx);
         }
     }
     va_end(ap2);
-    return ret;
+    return ret < 0 ? ret : (prefix_len < 0 ? prefix_len : prefix_len + ret);
 }
 
 void sys_log_push(const char *line)
 {
     if (!line || !s_buf || !s_mtx) return;
-
-    /* pktfwd 工作线程是普通任务（12KB 栈），可短暂等锁而非丢弃，确保突发的统计
-     * 上报不丢行；读路径只在锁内做几次 memcpy，竞争窗口极小。 */
     if (xSemaphoreTake(s_mtx, pdMS_TO_TICKS(20)) != pdTRUE) return;
+    char local_time[SYS_LOG_LOCAL_TIME_LEN];
+    format_local_time(local_time);
+    capture_text_locked(line, false, local_time);
+    xSemaphoreGive(s_mtx);
+}
 
-    static char tmp[256];
-    strncpy(tmp, line, sizeof(tmp) - 1);
-    tmp[sizeof(tmp) - 1] = '\0';
-    strip_ansi(tmp);
-
-    int64_t ts = (int64_t)esp_log_timestamp();
-
-    /* 按内嵌 '\n' 拆行：pktfwd 偶尔在一次调用里输出前导 '\n' 或多行块。 */
-    for (char *seg = tmp; ; ) {
-        char *nl = strchr(seg, '\n');
-        if (nl) *nl = '\0';
-        size_t sl = strlen(seg);
-        while (sl && seg[sl - 1] == '\r') seg[--sl] = '\0';
-        if (seg[0]) {
-            static sys_log_entry_t e;
-            memset(&e, 0, sizeof(e));
-            e.level = pktfwd_level(seg);
-            strncpy(e.tag, "pktfwd", sizeof(e.tag) - 1);
-            e.ts_ms = ts;
-            strncpy(e.msg, seg, sizeof(e.msg) - 1);
-            e.msg[sizeof(e.msg) - 1] = '\0';
-            ring_insert_locked(&e);
-        }
-        if (!nl) break;
-        seg = nl + 1;
-    }
-
+void sys_log_vpush(const char *fmt, va_list args)
+{
+    if (!s_buf || !s_mtx) return;
+    if (xSemaphoreTake(s_mtx, pdMS_TO_TICKS(20)) != pdTRUE) return;
+    char local_time[SYS_LOG_LOCAL_TIME_LEN];
+    format_local_time(local_time);
+    capture_format_locked(fmt, args, false, local_time);
     xSemaphoreGive(s_mtx);
 }
 
@@ -156,31 +253,47 @@ esp_err_t sys_log_init(void)
 {
     s_mtx = xSemaphoreCreateMutex();
     if (!s_mtx) return ESP_ERR_NO_MEM;
-    s_buf = heap_caps_malloc(sizeof(sys_log_entry_t) * SYS_LOG_CAPACITY, MALLOC_CAP_SPIRAM);
-    if (!s_buf) s_buf = heap_caps_malloc(sizeof(sys_log_entry_t) * SYS_LOG_CAPACITY, MALLOC_CAP_DEFAULT);
+    s_buf = heap_caps_malloc(sizeof(*s_buf) * SYS_LOG_CAPACITY, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     if (!s_buf) { vSemaphoreDelete(s_mtx); s_mtx = NULL; return ESP_ERR_NO_MEM; }
-    s_head = 0; s_count = 0; s_seq = 0;
+    memset(s_buf, 0, sizeof(*s_buf) * SYS_LOG_CAPACITY);
+    s_head = 0; s_count = 0; s_seq = 0; s_bytes = 0;
     s_orig_vprintf = esp_log_set_vprintf(sys_log_vprintf);
     return ESP_OK;
 }
 
-size_t sys_log_read_after(uint32_t after, size_t max, sys_log_entry_t *out, uint32_t *last_seq)
+size_t sys_log_read_after(uint32_t after, size_t max, const sys_log_entry_t **out, uint32_t *last_seq)
 {
     size_t produced = 0;
+    if (!s_mtx || !s_buf) { if (last_seq) *last_seq = 0; return 0; }
     xSemaphoreTake(s_mtx, portMAX_DELAY);
     if (last_seq) *last_seq = s_seq;
     size_t start = (s_head + SYS_LOG_CAPACITY - s_count) % SYS_LOG_CAPACITY;
     for (size_t i = 0; i < s_count && produced < max; i++) {
         size_t idx = (start + i) % SYS_LOG_CAPACITY;
-        if (s_buf[idx].seq > after) out[produced++] = s_buf[idx];
+        sys_log_record_t *record = s_buf[idx];
+        if (record->entry.seq > after) {
+            record->refs++;
+            out[produced++] = &record->entry;
+        }
     }
+    if (produced && last_seq) *last_seq = out[produced - 1]->seq;
     xSemaphoreGive(s_mtx);
     return produced;
 }
 
+void sys_log_release(const sys_log_entry_t **entries, size_t count)
+{
+    if (!count) return;
+    xSemaphoreTake(s_mtx, portMAX_DELAY);
+    for (size_t i = 0; i < count; i++) record_release_locked((sys_log_record_t *)entries[i]);
+    xSemaphoreGive(s_mtx);
+}
+
 void sys_log_clear(void)
 {
+    if (!s_mtx || !s_buf) return;
     xSemaphoreTake(s_mtx, portMAX_DELAY);
+    while (s_count) ring_evict_locked();
     s_head = 0;
     s_count = 0;
     xSemaphoreGive(s_mtx);

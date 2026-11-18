@@ -13,6 +13,7 @@ const operations = [
   ['POST', '/api/login'], ['POST', '/api/logout'], ['GET', '/api/auth/state'], ['PUT', '/api/password'],
   ['GET', '/api/status'],
   ['GET', '/api/ethernet'], ['PUT', '/api/ethernet'], ['POST', '/api/ethernet/power'],
+  ['GET', '/api/ntp'], ['PUT', '/api/ntp'],
   ['GET', '/api/wifi'], ['PUT', '/api/wifi'], ['GET', '/api/wifi/scan'],
   ['GET', '/api/lora'], ['PUT', '/api/lora'],
   ['GET', '/api/station'], ['PUT', '/api/station'],
@@ -35,7 +36,7 @@ describe('createGatewayApi', () => {
     client = new ApiClient();
   });
 
-  it('exposes the exact 36 firmware operations', async () => {
+  it('exposes the exact 38 firmware operations', async () => {
     const request = vi.spyOn(client, 'request').mockResolvedValue({} as never);
     const upload = vi.spyOn(client, 'upload').mockResolvedValue({} as never);
     const api = createGatewayApi(client);
@@ -52,6 +53,8 @@ describe('createGatewayApi', () => {
     await api.getEthernet();
     await api.putEthernet({ is_dhcp: true });
     await api.ethernetPower('cycle');
+    await api.getNtp();
+    await api.putNtp({ servers: ['ntp.aliyun.com'] });
     await api.getWifi();
     await api.putWifi({ enabled: true });
     await api.wifiScan();
@@ -100,9 +103,9 @@ describe('createGatewayApi', () => {
       new_password: 'new-password',
     });
     expect(request.mock.calls[7]![0].json).toEqual({ action: 'cycle' });
-    expect(request.mock.calls[21]![0].body).toBe(bytes);
-    expect(request.mock.calls[28]![0].json).toEqual({ type: 'system' });
-    expect(request.mock.calls[31]![0].responseType).toBe('blob');
+    expect(request.mock.calls[23]![0].body).toBe(bytes);
+    expect(request.mock.calls[30]![0].json).toEqual({ type: 'system' });
+    expect(request.mock.calls[33]![0].responseType).toBe('blob');
     expect(upload.mock.calls[0]![0]).toMatchObject({ data: bytes, onProgress: progress, signal: fsController.signal });
     expect(upload.mock.calls[1]![0]).toMatchObject({ data: bytes, onProgress: progress, signal: firmwareController.signal });
   });

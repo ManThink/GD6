@@ -127,19 +127,20 @@ void pkt_fwd_set_log_sink(pkt_fwd_log_sink_t sink) {
 }
 
 int pkt_fwd_log_printf(const char *fmt, ...) {
-    /* Per-call stack buffer keeps this reentrant across the up/down/jit worker
-     * threads. Their stacks are 12 KB (see esp_pthread_set_cfg in lora_pkt_fwd.c),
-     * so 256 B is safe. Note: printf/MSG are NOT redefined in this file (it does
-     * not include trace.h), so fputs/vsnprintf below hit real libc -- no recursion. */
-    char buf[256];
+    /* 串口直接交给 libc，保证长 JSON 及末尾换行完整输出。
+     * 本文件未引入 trace.h，vprintf 不会递归进入此函数。 */
+    pkt_fwd_log_sink_t sink = s_log_sink;
     va_list ap;
     va_start(ap, fmt);
-    int len = vsnprintf(buf, sizeof(buf), fmt, ap);
+    va_list mirror;
+    if (sink) va_copy(mirror, ap);
+    int len = vprintf(fmt, ap);
     va_end(ap);
-    if (len <= 0) return len;
 
-    fputs(buf, stdout);                 /* console (UART), as upstream did */
-    pkt_fwd_log_sink_t sink = s_log_sink;
-    if (sink) sink(buf);                /* mirror to the system log / web console */
+    if (sink) {
+        /* 完整参数交给日志模块，由其在 PSRAM 中按实际长度保存。 */
+        if (len != 0) sink(fmt, mirror); /* 串口写入失败也不影响网页记录。 */
+        va_end(mirror);
+    }
     return len;
 }

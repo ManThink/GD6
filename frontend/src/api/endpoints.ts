@@ -11,6 +11,8 @@ import type {
   CertKind,
   EthernetConfig,
   EthernetUpdate,
+  NtpConfig,
+  NtpUpdate,
   FileSystemState,
   FirmwareInfo,
   GatewayStatus,
@@ -43,6 +45,8 @@ export interface GatewayApi {
   status(signal?: AbortSignal): Promise<GatewayStatus>;
   getEthernet(signal?: AbortSignal): Promise<EthernetConfig>;
   putEthernet(body: EthernetUpdate): Promise<ApplyResult>;
+  getNtp(signal?: AbortSignal): Promise<NtpConfig>;
+  putNtp(body: NtpUpdate): Promise<ApplyResult>;
   ethernetPower(action: 'on' | 'off' | 'cycle'): Promise<{ power_on: boolean }>;
   getWifi(signal?: AbortSignal): Promise<WifiConfig>;
   putWifi(body: WifiUpdate): Promise<ApplyResult>;
@@ -121,6 +125,8 @@ export function createGatewayApi(client: ApiClient): GatewayApi {
     status: (signal) => client.request({ method: 'GET', path: '/api/status', signal }),
     getEthernet: (signal) => client.request({ method: 'GET', path: '/api/ethernet', signal }),
     putEthernet: (body) => client.request({ method: 'PUT', path: '/api/ethernet', json: body }),
+    getNtp: (signal) => client.request({ method: 'GET', path: '/api/ntp', signal }),
+    putNtp: (body) => client.request({ method: 'PUT', path: '/api/ntp', json: body }),
     ethernetPower: (action) =>
       client.request({ method: 'POST', path: '/api/ethernet/power', json: { action } }),
     getWifi: (signal) => client.request({ method: 'GET', path: '/api/wifi', signal }),

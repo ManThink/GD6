@@ -1654,6 +1654,7 @@ int lora_pkt_fwd_main(void)
     /* statistics variable */
     time_t t;
     char stat_timestamp[24];
+    char log_timestamp[40];
     float rx_ok_ratio;
     float rx_bad_ratio;
     float rx_nocrc_ratio;
@@ -1935,11 +1936,13 @@ int lora_pkt_fwd_main(void)
         /* wait for next reporting interval */
         wait_ms(1000 * stat_interval);
 
-        /* get timestamp for statistics */
+        /* 上报时间使用 UTC；串口统计使用本地时间，避免 UTC 数值被标成 CST。 */
         t = time(NULL);
         {
             struct tm tm_buf;
-            strftime(stat_timestamp, sizeof stat_timestamp, "%F %T %Z", gmtime_r(&t, &tm_buf));
+            /* newlib 的 %Z 可能取全局 TZ，因此 UTC 标签显式写为 GMT。 */
+            strftime(stat_timestamp, sizeof stat_timestamp, "%Y-%m-%d %H:%M:%S GMT", gmtime_r(&t, &tm_buf));
+            strftime(log_timestamp, sizeof log_timestamp, "%Y-%m-%d %H:%M:%S %Z %z", localtime_r(&t, &tm_buf));
         }
 
         /* access upstream statistics, copy and reset them */
@@ -2031,7 +2034,7 @@ int lora_pkt_fwd_main(void)
         }
 
         /* display a report */
-        printf("\n##### %s #####\n", stat_timestamp);
+        printf("\n##### %s #####\n", log_timestamp);
         printf("### [UPSTREAM] ###\n");
         printf("# RF packets received by concentrator: %u\n", cp_nb_rx_rcv);
         printf("# CRC_OK: %.2f%%, CRC_FAIL: %.2f%%, NO_CRC: %.2f%%\n", 100.0 * rx_ok_ratio, 100.0 * rx_bad_ratio, 100.0 * rx_nocrc_ratio);
@@ -2171,6 +2174,37 @@ cleanup_threads:
     return main_status;
 }
 
+/* 系统时钟已同步的下限。早于此时刻说明 SNTP 还没对上，
+ * 写出的 time 会被网络服务器当成过期包。 */
+#define SYS_TIME_VALID_EPOCH 1577836800L /* 2020-01-01T00:00:00Z */
+
+/* 用「当前系统 UTC + 集中器计数差」还原收包时刻。
+ * count_us 是 32 位微秒计数，约 71.6 分钟回绕；差值按有符号 32 位取最短路径。
+ * 没有 GPS 时精度取决于 SNTP，只适合网络服务器记日志和去重，不能做 TDOA。 */
+static bool sys_utc_from_count(uint32_t pkt_count_us, uint32_t inst_count_us,
+                               const struct timespec *inst_utc,
+                               struct timespec *pkt_utc) {
+    int64_t usec;
+    int32_t delta_us;
+
+    if ((pkt_utc == NULL) || (inst_utc == NULL)) {
+        return false;
+    }
+    if (inst_utc->tv_sec < (time_t)SYS_TIME_VALID_EPOCH) {
+        return false;
+    }
+    delta_us = (int32_t)(pkt_count_us - inst_count_us);
+    usec = (int64_t)inst_utc->tv_sec * 1000000LL
+         + (int64_t)(inst_utc->tv_nsec / 1000L)
+         + (int64_t)delta_us;
+    if (usec < 0) {
+        return false;
+    }
+    pkt_utc->tv_sec = (time_t)(usec / 1000000LL);
+    pkt_utc->tv_nsec = (long)((usec % 1000000LL) * 1000L);
+    return true;
+}
+
 /* -------------------------------------------------------------------------- */
 /* --- THREAD 1: RECEIVING PACKETS AND FORWARDING THEM ---------------------- */
 
@@ -2178,7 +2212,7 @@ void *thread_up(void *arg) {
     (void)arg;
     int i, j, k; /* loop variables */
     unsigned pkt_in_dgram; /* nb on Lora packet in the current datagram */
-    char stat_timestamp[24];
+    char stat_timestamp[40];
     time_t t;
 
     /* allocate memory for packet fetching and processing.
@@ -2209,6 +2243,12 @@ void *thread_up(void *arg) {
     /* local copy of GPS time reference */
     bool ref_ok = false; /* determine if GPS time reference must be used or not */
     struct tref local_ref; /* time reference used for UTC <-> timestamp conversion */
+    /* 无 GPS 时用系统时钟补 rxpk 的 time */
+    bool sys_ref_ok = false;
+    struct timespec sys_utc;
+    uint32_t sys_inst_us = 0;
+    static bool sys_clock_warned = false;
+    static bool sys_clock_announced = false;
 
     /* data buffers */
     if (buff_up == NULL) {
@@ -2286,11 +2326,42 @@ void *thread_up(void *arg) {
             ref_ok = false;
         }
 
-        /* get timestamp for statistics */
+        /* 本机未接 GPS，lgw_cnt2utc 也是空实现。SNTP 对时后，
+         * 用系统 UTC 和集中器瞬时计数给每个 rxpk 补 time。 */
+        sys_ref_ok = false;
+        if (nb_pkt > 0) {
+            struct timespec utc_now;
+            uint32_t inst_us = 0;
+            int cnt_rc;
+
+            pthread_mutex_lock(&mx_concent);
+            cnt_rc = lgw_get_instcnt(&inst_us);
+            if ((cnt_rc == LGW_HAL_SUCCESS) &&
+                (clock_gettime(CLOCK_REALTIME, &utc_now) != 0)) {
+                cnt_rc = LGW_HAL_ERROR;
+            }
+            pthread_mutex_unlock(&mx_concent);
+            if (cnt_rc == LGW_HAL_SUCCESS) {
+                if (utc_now.tv_sec >= (time_t)SYS_TIME_VALID_EPOCH) {
+                    sys_inst_us = inst_us;
+                    sys_utc = utc_now;
+                    sys_ref_ok = true;
+                    if (!sys_clock_announced) {
+                        MSG("INFO: [up] rxpk time taken from system clock (no GPS)\n");
+                        sys_clock_announced = true;
+                    }
+                } else if (!sys_clock_warned) {
+                    MSG("WARNING: [up] system clock not synced, rxpk time omitted\n");
+                    sys_clock_warned = true;
+                }
+            }
+        }
+
+        /* 当前时间调试日志按系统配置的本地时区显示。 */
         t = time(NULL);
         {
             struct tm tm_buf;
-            strftime(stat_timestamp, sizeof stat_timestamp, "%F %T %Z", gmtime_r(&t, &tm_buf));
+            strftime(stat_timestamp, sizeof stat_timestamp, "%Y-%m-%d %H:%M:%S %Z %z", localtime_r(&t, &tm_buf));
         }
         MSG_DEBUG(DEBUG_PKT_FWD, "\nCurrent time: %s \n", stat_timestamp);
 
@@ -2390,6 +2461,7 @@ void *thread_up(void *arg) {
             }
 
             /* Packet RX time (GPS based), 37 useful chars */
+            bool wrote_time = false;
             if (ref_ok == true) {
                 /* convert packet timestamp to UTC absolute time */
                 j = lgw_cnt2utc(local_ref, p->count_us, &pkt_utc_time);
@@ -2400,6 +2472,7 @@ void *thread_up(void *arg) {
                     j = snprintf((char *)(buff_up + buff_index), TX_BUFF_SIZE-buff_index, ",\"time\":\"%04i-%02i-%02iT%02i:%02i:%02i.%06liZ\"", (x->tm_year)+1900, (x->tm_mon)+1, x->tm_mday, x->tm_hour, x->tm_min, x->tm_sec, (pkt_utc_time.tv_nsec)/1000); /* ISO 8601 format */
                     if (j > 0) {
                         buff_index += j;
+                        wrote_time = true;
                     } else {
                         MSG("ERROR: [up] snprintf failed line %u\n", (__LINE__ - 4));
                         exit(EXIT_FAILURE);
@@ -2410,6 +2483,21 @@ void *thread_up(void *arg) {
                 if (j == LGW_GPS_SUCCESS) {
                     pkt_gps_time_ms = pkt_gps_time.tv_sec * 1E3 + pkt_gps_time.tv_nsec / 1E6;
                     j = snprintf((char *)(buff_up + buff_index), TX_BUFF_SIZE-buff_index, ",\"tmms\":%" PRIu64 "", pkt_gps_time_ms); /* GPS time in milliseconds since 06.Jan.1980 */
+                    if (j > 0) {
+                        buff_index += j;
+                    } else {
+                        MSG("ERROR: [up] snprintf failed line %u\n", (__LINE__ - 4));
+                        exit(EXIT_FAILURE);
+                    }
+                }
+            }
+            /* 没有可用的 GPS UTC 时，用系统时钟补 ISO 8601 time。 */
+            if ((wrote_time == false) && (sys_ref_ok == true) &&
+                sys_utc_from_count(p->count_us, sys_inst_us, &sys_utc, &pkt_utc_time)) {
+                struct tm tm_buf;
+                x = gmtime_r(&(pkt_utc_time.tv_sec), &tm_buf);
+                if (x != NULL) {
+                    j = snprintf((char *)(buff_up + buff_index), TX_BUFF_SIZE-buff_index, ",\"time\":\"%04i-%02i-%02iT%02i:%02i:%02i.%06liZ\"", (x->tm_year)+1900, (x->tm_mon)+1, x->tm_mday, x->tm_hour, x->tm_min, x->tm_sec, (pkt_utc_time.tv_nsec)/1000);
                     if (j > 0) {
                         buff_index += j;
                     } else {

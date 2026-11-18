@@ -13,6 +13,7 @@ import { LnsPage } from '../features/lns/LnsPage';
 import { LoginPage } from '../features/login/LoginPage';
 import { LogsPage } from '../features/logs/LogsPage';
 import { NetworkStatusPage } from '../features/netstatus/NetworkStatusPage';
+import { NtpPage } from '../features/ntp/NtpPage';
 import { OverviewPage } from '../features/overview/OverviewPage';
 import { RadioPage } from '../features/radio/RadioPage';
 import { RemotePage } from '../features/remote/RemotePage';
@@ -32,6 +33,7 @@ const PAGES: Record<RouteKey, ComponentType> = {
   ethernet: EthernetPage,
   wifi: WifiPage,
   cellular: CellularPage,
+  ntp: NtpPage,
   logs: LogsPage,
   firmware: FirmwarePage,
   files: FilesPage,

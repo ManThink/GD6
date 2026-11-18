@@ -102,6 +102,16 @@ export interface EthernetConfig {
   power_on: boolean;
 }
 
+export interface NtpConfig {
+  servers: string[];
+  timezone: string;
+}
+
+export interface NtpUpdate {
+  servers: string[];
+  timezone?: string;
+}
+
 export interface EthernetUpdate {
   is_dhcp?: boolean;
   static_ip?: string;
@@ -387,6 +397,7 @@ export type LogLevel = 'DEBUG' | 'INFO' | 'WARN' | 'ERR';
 export interface LogEntry {
   seq: number;
   ts_ms: number;
+  local_time?: string;
   level: LogLevel;
   tag: string;
   msg: string;

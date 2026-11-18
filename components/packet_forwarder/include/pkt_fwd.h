@@ -1,6 +1,7 @@
 #pragma once
 
 #include <stdbool.h>
+#include <stdarg.h>
 #include <stdint.h>
 
 #include "esp_err.h"
@@ -48,19 +49,18 @@ int64_t pkt_fwd_last_ack_age_ms(void);
 esp_err_t pkt_fwd_wait_stopped(uint32_t timeout_ms);
 
 /**
- * Sink for tee'd packet-forwarder output. Receives one already-formatted log
- * line (may contain embedded '\n'); must not block or call printf/MSG.
+ * 同步接收转发器的格式字符串和参数副本，不限制正文长度。
+ * 回调须在返回前消费参数，不得长时间阻塞或调用 printf/MSG。
  */
-typedef void (*pkt_fwd_log_sink_t)(const char *line);
+typedef void (*pkt_fwd_log_sink_t)(const char *fmt, va_list args);
 
 /** Register (or clear, with NULL) the sink that mirrors pktfwd output to the
  *  app (e.g. the in-RAM system log feeding the web console). */
 void pkt_fwd_set_log_sink(pkt_fwd_log_sink_t sink);
 
 /**
- * Tee replacement for the upstream printf/MSG output (see trace.h). Formats the
- * message once, emits it to the console (UART) as usual, then forwards it to the
- * registered sink. Returns the number of characters written to the console.
+ * 替代上游 printf/MSG（见 trace.h）。串口完整输出原始格式化内容，
+ * 再将完整参数副本交给已注册的回调。返回串口写入字符数，输出失败返回负数。
  */
 int pkt_fwd_log_printf(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 

@@ -39,7 +39,13 @@ extern "C" {
 /* ---- SNTP / timezone ---- */
 #define W5500_SNTP_SERVER       "ntp.aliyun.com"
 #define W5500_SNTP_BACKUP       "cn.pool.ntp.org"
+#define W5500_SNTP_POOL         "pool.ntp.org"
 #define W5500_TIMEZONE          "CST-8"
+/* 主机名含结尾 NUL。与 lwIP CONFIG_LWIP_SNTP_MAX_SERVERS 保持一致。 */
+#define NTP_CONFIG_PATH         "/spiffs/ntp_config.json"
+#define NTP_SERVER_SLOTS        3
+#define NTP_SERVER_LEN          254
+#define NTP_TIMEZONE_LEN        16
 
 /* ---- HTTP self-test ---- */
 #define W5500_HTTP_TEST_URL     "http://www.baidu.com"
@@ -74,7 +80,47 @@ esp_err_t ethernet_w5500_wait_for_ip(uint32_t timeout_ms);
 /** True once link is up and IP has been obtained. */
 bool ethernet_w5500_is_connected(void);
 
-/** Start SNTP and block up to timeout_ms for first sync. Sets local TZ. */
+/** 主机名或 IPv4。拒绝空串、端口、路径和前导零。 */
+bool ethernet_w5500_ntp_host_valid(const char *host);
+
+/** 服务器名比较，忽略大小写。 */
+bool ethernet_w5500_ntp_same_host(const char *a, const char *b);
+
+/** 固定 UTC 偏移白名单，保留 CST-8 作为出厂默认；不自动切换夏令时。 */
+bool ethernet_w5500_ntp_timezone_valid(const char *timezone);
+
+/** 调用方持有配置事务锁时应用时区，不修改系统 UTC 时钟。 */
+esp_err_t ethernet_w5500_ntp_apply_timezone(const char *timezone);
+
+/** SPIFFS 挂载后、网络任务启动前恢复时区；缺失或非法配置使用出厂默认。 */
+esp_err_t ethernet_w5500_ntp_init_timezone(void);
+
+/**
+ * NTP 配置事务锁：写入、文件替换和变更通知必须在同一事务中。
+ * 持锁期间不能调用 ntp_load 或 sntp_sync；它们会自行获取此锁。
+ */
+esp_err_t ethernet_w5500_ntp_config_begin(void);
+void ethernet_w5500_ntp_config_end(void);
+
+/**
+ * 读取 /spiffs/ntp_config.json（损坏时回退 .bak）。
+ * 内部持有配置事务锁。hosts 必须有 NTP_SERVER_SLOTS 行。
+ * 成功时 *count 为 1..NTP_SERVER_SLOTS；无有效配置时填入出厂默认。
+ */
+esp_err_t ethernet_w5500_ntp_load(char hosts[][NTP_SERVER_LEN], size_t *count,
+                                 char timezone[NTP_TIMEZONE_LEN]);
+
+/** 调用方已持有配置事务锁时读取；只读时区可将 hosts/count 同时传 NULL。timezone 可为 NULL。 */
+void ethernet_w5500_ntp_load_locked(char hosts[][NTP_SERVER_LEN], size_t *count,
+                                   char timezone[NTP_TIMEZONE_LEN]);
+
+/** 尚未对时且没有在途任务时，启动重试任务。供网口 / PPP 拿到 IP 时调用。 */
+void ethernet_w5500_sntp_kick(void);
+
+/** 配置已写入。清掉“已对时”标记并立刻再对一次。 */
+void ethernet_w5500_sntp_config_changed(void);
+
+/** 启动 SNTP 并等待首次对时，最长 timeout_ms；保留当前本地时区。 */
 esp_err_t ethernet_w5500_sntp_sync(uint32_t timeout_ms);
 
 /** Single blocking HTTP GET against W5500_HTTP_TEST_URL. */

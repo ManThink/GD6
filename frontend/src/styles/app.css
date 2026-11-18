@@ -287,7 +287,7 @@
 .logs-poll-error .wc-btn { flex: 0 0 auto; }
 .logs-viewport { height: 440px; overflow: auto; padding: 10px 12px; border: 1px solid var(--border); border-radius: var(--r-sm); background: #0d1117; color: #c9d1d9; font-family: var(--font-mono); font-size: 12px; line-height: 1.65; scrollbar-gutter: stable; }
 .logs-viewport:focus-visible { outline: 3px solid color-mix(in srgb, var(--accent) 42%, transparent); outline-offset: 2px; }
-.logs-line { display: grid; min-width: 0; grid-template-columns: 88px 52px minmax(0, 1fr); gap: 8px; }
+.logs-line { display: grid; min-width: 0; grid-template-columns: 30ch 52px minmax(0, 1fr); gap: 8px; }
 .logs-timestamp { color: #6e7681; font-variant-numeric: tabular-nums; text-align: right; }
 .logs-level { font-weight: 700; }
 .logs-level-ERR { color: #ff7b72; }
@@ -411,7 +411,8 @@
   .radio-save-hint { flex-basis: calc(100% - 190px); }
   .logs-actions { justify-content: flex-start; }
   .logs-viewport { height: 380px; padding: 9px; }
-  .logs-line { grid-template-columns: 78px 48px minmax(0, 1fr); gap: 6px; }
+  .logs-line { grid-template-columns: 48px minmax(0, 1fr); gap: 0 6px; margin-bottom: 6px; }
+  .logs-timestamp { grid-column: 1 / -1; text-align: left; }
   .firmware-selection { grid-template-columns: 1fr 1fr; }
   .firmware-selection .wc-btn { grid-column: 1 / -1; justify-self: start; }
 }

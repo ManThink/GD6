@@ -58,39 +58,10 @@ static esp_err_t mount_spiffs(void) {
     return ESP_OK;
 }
 
-/* SNTP retry: kicked off by the first uplink that gets an IP. The kick spawns
- * a one-shot task that keeps trying until the time is synced — earlier this
- * was fire-and-forget and a single transient DNS / NTP failure left the clock
- * stuck at the 1970 epoch, which corrupts every LoRa packet timestamp. */
-static volatile bool s_sntp_synced  = false;
-static volatile bool s_sntp_pending = false;
-
-static void sntp_retry_task(void *arg)
-{
-    (void)arg;
-    int backoff_s = 5;
-    while (!s_sntp_synced) {
-        if (ethernet_w5500_sntp_sync(15000) == ESP_OK) {
-            s_sntp_synced = true;
-            break;
-        }
-        ESP_LOGW(TAG, "SNTP sync failed; retrying in %d s", backoff_s);
-        vTaskDelay(pdMS_TO_TICKS(backoff_s * 1000));
-        if (backoff_s < 300) backoff_s *= 2;
-    }
-    s_sntp_pending = false;
-    vTaskDelete(NULL);
-}
-
-static void sntp_kick_once(void *arg, esp_event_base_t base, int32_t id, void *data)
+static void sntp_on_ip(void *arg, esp_event_base_t base, int32_t id, void *data)
 {
     (void)arg; (void)base; (void)id; (void)data;
-    if (s_sntp_synced || s_sntp_pending) return;
-    s_sntp_pending = true;
-    if (xTaskCreatePinnedToCore(sntp_retry_task, "sntp_retry", 4096, NULL, 4, NULL, tskNO_AFFINITY) != pdPASS) {
-        ESP_LOGE(TAG, "failed to spawn SNTP retry task");
-        s_sntp_pending = false;
-    }
+    ethernet_w5500_sntp_kick();
 }
 
 /* 网络看门狗：pkt_fwd 启动后常驻。连续断网累计 NET_WAIT_TIMEOUT_S 秒则重启。
@@ -157,7 +128,7 @@ void app_main(void)
         ESP_LOGW(TAG, "sys_log_init failed; /api/logs will be empty");
     } else {
         /* 让 packet forwarder 的 printf/MSG 也镜像进系统日志，供 web 控制台查看。 */
-        pkt_fwd_set_log_sink(sys_log_push);
+        pkt_fwd_set_log_sink(sys_log_vpush);
     }
 
     /* 状态灯 + 按键恢复出厂：尽早就绪，需独立于后续阶段；均非致命。
@@ -180,6 +151,10 @@ void app_main(void)
 
     /* ---- Phase 1: SPIFFS (mount early so config is available) ---- */
     bool spiffs_ok = (mount_spiffs() == ESP_OK);
+    /* 时区不依赖网络或对时成功，启动时即恢复本地日志的显示偏移。 */
+    if (ethernet_w5500_ntp_init_timezone() != ESP_OK) {
+        ESP_LOGW(TAG, "恢复本地时区失败");
+    }
 
     /* 故障报警灯：必须在 SPIFFS 挂载后才启动。其轮询任务（优先级 4，高于本主任务）
      * 一启动就读 /spiffs/global_conf.json 选 station/pktfwd 分支并**永久缓存**结果；
@@ -209,8 +184,8 @@ void app_main(void)
 
     net_route_mgr_init();
     /* One-shot SNTP: fire on the first uplink IP (eth or ppp). */
-    esp_event_handler_register(IP_EVENT, IP_EVENT_ETH_GOT_IP, sntp_kick_once, NULL);
-    esp_event_handler_register(IP_EVENT, IP_EVENT_PPP_GOT_IP, sntp_kick_once, NULL);
+    esp_event_handler_register(IP_EVENT, IP_EVENT_ETH_GOT_IP, sntp_on_ip, NULL);
+    esp_event_handler_register(IP_EVENT, IP_EVENT_PPP_GOT_IP, sntp_on_ip, NULL);
 
     esp_err_t eth_start = ethernet_w5500_start_from_config();
     if (eth_start != ESP_OK) {

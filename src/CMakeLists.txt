@@ -18,6 +18,7 @@ idf_component_register(
         ${CMAKE_SOURCE_DIR}/.embed_gen/cellular_config.json
         ${CMAKE_SOURCE_DIR}/.embed_gen/mqtt_bridge_config.json
         ${CMAKE_SOURCE_DIR}/.embed_gen/remote_config.json
+        ${CMAKE_SOURCE_DIR}/.embed_gen/ntp_config.json
     REQUIRES
         esp_eth
         esp_netif

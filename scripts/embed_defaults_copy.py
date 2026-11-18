@@ -33,6 +33,7 @@ FILES = [
     "cellular_config.json",
     "mqtt_bridge_config.json",
     "remote_config.json",
+    "ntp_config.json",
 ]
 
 os.makedirs(GEN_DIR, exist_ok=True)

@@ -1,0 +1,19 @@
+{
+    "wireguard": {
+        "enabled": false,
+        "private_key": "",
+        "address": "",
+        "listen_port": 0,
+        "mtu": 1420,
+        "peer": {
+            "public_key": "",
+            "preshared_key": "",
+            "endpoint": "",
+            "port": 51820,
+            "allowed_ips": [
+                "10.8.0.0/24"
+            ],
+            "persistent_keepalive": 25
+        }
+    }
+}

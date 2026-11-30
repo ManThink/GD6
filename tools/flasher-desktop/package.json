@@ -1,0 +1,71 @@
+{
+  "name": "gd6-flasher-desktop",
+  "version": "1.1.5",
+  "private": true,
+  "description": "Offline Windows desktop ESP32 serial flasher for GD6 LoRaWAN Gateway",
+  "author": "ManThink GD6",
+  "main": "src/main.cjs",
+  "scripts": {
+    "start": "node scripts/run-electron.cjs .",
+    "smoke": "node scripts/run-electron.cjs . --smoke-test",
+    "test": "node --test test/test_serial_ports.mjs test/test_local_firmware.mjs test/test_desktop_app_integration.mjs",
+    "check": "node --check src/main.cjs && node --check src/preload.cjs && node --check src/serial-ports.mjs && node --check src/local-firmware.mjs && node --check src/settings-store.mjs && node --check scripts/run-electron.cjs",
+    "icon": "python scripts/generate-icon.py",
+    "build:dir": "electron-builder --win dir --x64",
+    "build:win": "electron-builder --win portable dir --x64"
+  },
+  "devDependencies": {
+    "electron": "^35.0.0",
+    "electron-builder": "^25.1.8"
+  },
+  "build": {
+    "appId": "com.manthink.gd6.flasher",
+    "productName": "GD6 Flasher",
+    "asar": true,
+    "directories": {
+      "output": "release"
+    },
+    "files": [
+      "src/**/*",
+      "assets/**/*",
+      "package.json"
+    ],
+    "extraResources": [
+      {
+        "from": "../flasher",
+        "to": "flasher",
+        "filter": [
+          "index.html",
+          "app.js",
+          "api.js",
+          "flash-plan.mjs",
+          "full-image-selection.mjs",
+          "image-types.mjs",
+          "reset.mjs",
+          "tpl5010-feed.mjs",
+          "vendor/esptool-js.bundle.js"
+        ]
+      }
+    ],
+    "win": {
+      "icon": "assets/icon.ico",
+      "target": [
+        {
+          "target": "portable",
+          "arch": [
+            "x64"
+          ]
+        },
+        {
+          "target": "dir",
+          "arch": [
+            "x64"
+          ]
+        }
+      ]
+    },
+    "portable": {
+      "artifactName": "GD6-Flasher-${version}-win-x64-portable.${ext}"
+    }
+  }
+}

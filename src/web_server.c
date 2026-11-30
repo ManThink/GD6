@@ -16,6 +16,7 @@
 #include "esp_log.h"
 #include "esp_err.h"
 #include "esp_system.h"
+#include "esp_timer.h"
 #include "esp_spiffs.h"
 #include "esp_heap_caps.h"
 #include "esp_http_server.h"
@@ -42,6 +43,7 @@
 #include "basicstation.h"
 #include "remote_config.h"
 #include "remote_config_settings.h"
+#include "esp_wireguard.h"
 
 static const char *TAG = "web";
 
@@ -208,6 +210,74 @@ static esp_err_t api_status_get(httpd_req_t *req)
     if (!resp) { httpd_resp_send_500(req); return ESP_FAIL; }
     send_json(req, resp, status);
     free(resp);
+    return ESP_OK;
+}
+
+/* ---- GET /api/device/info ---- (公开接口，无鉴权；仅返回非敏感基础设备信息) ---- */
+static esp_err_t api_device_info_get(httpd_req_t *req)
+{
+    JSON_Value *res = json_value_init_object();
+    if (!res) { httpd_resp_send_500(req); return ESP_FAIL; }
+    JSON_Object *o = json_value_get_object(res);
+
+    const char *model      = "GD6";
+    const char *gateway_id = "";
+    const char *region     = "CN470";
+    uplink_driver_t drv    = UPLINK_PKTFWD;
+    JSON_Value *gc = json_parse_file_with_comments("/spiffs/global_conf.json");
+    if (gc) {
+        JSON_Object *gco = json_value_get_object(gc);
+        if (gco) {
+            drv = uplink_driver_parse(json_object_get_string(gco, "uplink_driver"));
+            JSON_Object *gw = json_object_get_object(gco, "gateway_conf");
+            if (gw) {
+                const char *m = json_object_get_string(gw, "model");
+                const char *g = json_object_get_string(gw, "gateway_ID");
+                const char *r = json_object_get_string(gw, "region");
+                if (m && m[0]) model = m;
+                if (g)         gateway_id = g;
+                if (r && r[0]) region = r;
+            }
+        }
+    }
+
+    uint8_t mac[6] = {0};
+    esp_read_mac(mac, ESP_MAC_ETH);
+    char mac_str[18];
+    snprintf(mac_str, sizeof(mac_str), "%02x:%02x:%02x:%02x:%02x:%02x",
+             mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+
+    ota_info_t fwinfo;
+    memset(&fwinfo, 0, sizeof(fwinfo));
+    (void)ota_get_info(&fwinfo);
+
+    int64_t uptime_s = esp_timer_get_time() / 1000000LL;
+    if (uptime_s < 0) uptime_s = 0;
+
+    bool ok =
+        json_object_set_string(o, "model", model) == JSONSuccess &&
+        json_object_set_string(o, "gateway_id", gateway_id) == JSONSuccess &&
+        json_object_set_string(o, "mac", mac_str) == JSONSuccess &&
+        json_object_set_string(o, "firmware", fwinfo.version) == JSONSuccess &&
+        json_object_set_string(o, "build_date", fwinfo.build_date) == JSONSuccess &&
+        json_object_set_string(o, "chip_model", "ESP32-S3") == JSONSuccess &&
+        json_object_set_string(o, "region", region) == JSONSuccess &&
+        json_object_set_string(o, "driver", uplink_driver_str(drv)) == JSONSuccess &&
+        json_object_set_number(o, "uptime_seconds", (double)uptime_s) == JSONSuccess &&
+        json_object_set_string(o, "sdk_version", esp_get_idf_version()) == JSONSuccess;
+
+    if (gc) json_value_free(gc);
+    if (!ok) {
+        json_value_free(res);
+        httpd_resp_send_500(req);
+        return ESP_FAIL;
+    }
+
+    char *js = json_serialize_to_string(res);
+    json_value_free(res);
+    if (!js) { httpd_resp_send_500(req); return ESP_FAIL; }
+    send_json(req, js, 200);
+    json_free_serialized_string(js);
     return ESP_OK;
 }
 
@@ -562,6 +632,72 @@ static esp_err_t api_mqtt_bridge_status_get(httpd_req_t *req)
     if (!resp) { httpd_resp_send_500(req); return ESP_FAIL; }
     send_json(req, resp, status);
     free(resp);
+    return ESP_OK;
+}
+
+static esp_err_t api_wireguard_get(httpd_req_t *req)
+{
+    WEB_AUTH_GUARD(req);
+    char *resp = NULL; int status = 500;
+    config_rpc_get("wireguard", &resp, &status);
+    if (!resp) { httpd_resp_send_500(req); return ESP_FAIL; }
+    send_json(req, resp, status);
+    free(resp);
+    return ESP_OK;
+}
+
+static esp_err_t api_wireguard_put(httpd_req_t *req)
+{
+    WEB_AUTH_GUARD(req);
+    char *body = read_body(req);
+    if (!body) { httpd_resp_send_500(req); return ESP_FAIL; }
+    char *resp = NULL; int status = 500;
+    config_rpc_set("wireguard", body, &resp, &status);
+    free(body);
+    if (!resp) { httpd_resp_send_500(req); return ESP_FAIL; }
+    send_json(req, resp, status);
+    free(resp);
+    return ESP_OK;
+}
+
+static esp_err_t api_wireguard_status_get(httpd_req_t *req)
+{
+    WEB_AUTH_GUARD(req);
+    char *resp = NULL; int status = 500;
+    config_rpc_get("wireguard_status", &resp, &status);
+    if (!resp) { httpd_resp_send_500(req); return ESP_FAIL; }
+    send_json(req, resp, status);
+    free(resp);
+    return ESP_OK;
+}
+
+static esp_err_t api_wireguard_keygen_post(httpd_req_t *req)
+{
+    WEB_AUTH_GUARD(req);
+    char priv[ESP_WIREGUARD_KEY_B64_LEN + 1];
+    char pub[ESP_WIREGUARD_KEY_B64_LEN + 1];
+    if (!esp_wireguard_generate_keypair(priv, pub)) {
+        send_json(req, "{\"error\":\"keygen failed\"}", 500);
+        return ESP_OK;
+    }
+
+    JSON_Value *res = json_value_init_object();
+    if (!res) {
+        memset(priv, 0, sizeof(priv));
+        httpd_resp_send_500(req);
+        return ESP_FAIL;
+    }
+    JSON_Object *o = json_value_get_object(res);
+    json_object_set_string(o, "private_key", priv);
+    json_object_set_string(o, "public_key", pub);
+    char *js = json_serialize_to_string(res);
+    json_value_free(res);
+    volatile char *vp = priv;
+    for (size_t i = 0; i < sizeof(priv); i++) vp[i] = 0;
+
+    if (!js) { httpd_resp_send_500(req); return ESP_FAIL; }
+    send_json(req, js, 200);
+    json_free_serialized_string(js);
     return ESP_OK;
 }
 
@@ -1311,7 +1447,7 @@ esp_err_t web_server_start(void)
     /* MQTT bridge 配置会在请求处理链中同步 stop/start；ESP-IDF 默认的
      * 4096 字节栈无法容纳配置副本、JSON 处理和 MQTT client 初始化调用链。 */
     cfg.stack_size       = 8192;
-    cfg.max_uri_handlers = 42;
+    cfg.max_uri_handlers = 48;
     cfg.uri_match_fn     = httpd_uri_match_wildcard;
     /* Keep httpd's default max_open_sockets (7); CONFIG_LWIP_MAX_SOCKETS=16
      * leaves room for pkt_fwd (2 UDP) + mqtt_bridge (2 UDP + 1 TCP) alongside
@@ -1327,7 +1463,8 @@ esp_err_t web_server_start(void)
     }
 
     /* Register API handlers */
-    register_handler(s_server, "/api/status",   HTTP_GET,  api_status_get);
+    register_handler(s_server, "/api/status",      HTTP_GET,  api_status_get);
+    register_handler(s_server, "/api/device/info", HTTP_GET,  api_device_info_get);
     register_handler(s_server, "/api/ntp",      HTTP_GET,  api_ntp_get);
     register_handler(s_server, "/api/ntp",      HTTP_PUT,  api_ntp_put);
     register_handler(s_server, "/api/ethernet", HTTP_GET,  api_ethernet_get);
@@ -1343,6 +1480,10 @@ esp_err_t web_server_start(void)
     register_handler(s_server, "/api/cellular", HTTP_GET,  api_cellular_get);
     register_handler(s_server, "/api/cellular", HTTP_PUT,  api_cellular_put);
     register_handler(s_server, "/api/cellular/status", HTTP_GET, api_cellular_status_get);
+    register_handler(s_server, "/api/wireguard",        HTTP_GET,  api_wireguard_get);
+    register_handler(s_server, "/api/wireguard",        HTTP_PUT,  api_wireguard_put);
+    register_handler(s_server, "/api/wireguard/status", HTTP_GET,  api_wireguard_status_get);
+    register_handler(s_server, "/api/wireguard/keygen", HTTP_POST, api_wireguard_keygen_post);
     register_handler(s_server, "/api/mqtt_bridge",        HTTP_GET,    api_mqtt_bridge_get);
     register_handler(s_server, "/api/mqtt_bridge",        HTTP_PUT,    api_mqtt_bridge_put);
     register_handler(s_server, "/api/mqtt_bridge/status", HTTP_GET,    api_mqtt_bridge_status_get);

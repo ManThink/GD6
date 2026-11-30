@@ -56,6 +56,11 @@ CONFIG_LWIP_LOCAL_HOSTNAME="GD6"
 # (0x8002) on the MQTT connection. 16 gives headroom for all concurrent users.
 CONFIG_LWIP_MAX_SOCKETS=16
 
+# WireGuard 握手与加解密在 lwIP tcpip_thread 中执行，3072 默认栈不足以承载
+# X25519/BLAKE2s/Noise 状态与并发网卡回调；扩至 6144 并为原始 UDP PCB 预留余量。
+CONFIG_LWIP_TCPIP_TASK_STACK_SIZE=6144
+CONFIG_LWIP_MAX_UDP_PCBS=20
+
 # Remote Config 依赖删除事件及时释放已由 ESP-MQTT 过期移除的周期 outbox tracker。
 CONFIG_MQTT_REPORT_DELETED_MESSAGES=y
 

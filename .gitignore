@@ -6,6 +6,8 @@
 tools/flasher/firmware_store/
 tools/flasher/users.json
 tools/flasher/.env
+tools/flasher-desktop/node_modules/
+tools/flasher-desktop/release/
 __pycache__/
 *.pyc
 .embed_gen/

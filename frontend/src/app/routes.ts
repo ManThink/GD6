@@ -8,6 +8,7 @@ export const ROUTE_KEYS = [
   'ethernet',
   'wifi',
   'cellular',
+  'wireguard',
   'ntp',
   'logs',
   'firmware',
@@ -26,6 +27,7 @@ export type RouteIcon =
   | 'globe'
   | 'wifi'
   | 'cell'
+  | 'vpn'
   | 'clock'
   | 'log'
   | 'firmware'
@@ -53,6 +55,7 @@ export const ROUTES = [
   { key: 'ethernet', labelKey: 'nav.ethernet', icon: 'globe', group: 'network' },
   { key: 'wifi', labelKey: 'nav.wifi', icon: 'wifi', group: 'network' },
   { key: 'cellular', labelKey: 'nav.cellular', icon: 'cell', group: 'network' },
+  { key: 'wireguard', labelKey: 'nav.wireguard', icon: 'vpn', group: 'network' },
   { key: 'ntp', labelKey: 'nav.ntp', icon: 'clock', group: 'network' },
   { key: 'logs', labelKey: 'nav.logs', icon: 'log', group: 'system' },
   { key: 'firmware', labelKey: 'nav.firmware', icon: 'firmware', group: 'system' },

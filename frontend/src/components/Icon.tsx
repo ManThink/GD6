@@ -12,6 +12,7 @@ const PATHS = {
   globe: <><circle cx="12" cy="12" r="9" /><path d="M3 12h18M12 3a15 15 0 0 1 0 18M12 3a15 15 0 0 0 0 18" /></>,
   wifi: <><path d="M4 10a12 12 0 0 1 16 0M7 14a8 8 0 0 1 10 0M10 18a3 3 0 0 1 4 0" /><circle cx="12" cy="20" r=".5" /></>,
   cell: <path d="M5 20v-3M9 20v-6M13 20v-9M17 20V8M21 20V5" />,
+  vpn: <><path d="M12 3l7 3v5c0 4.5-3 7.8-7 10-4-2.2-7-5.5-7-10V6z" /><circle cx="12" cy="11" r="2" /><path d="M12 13v3" /></>,
   clock: <><circle cx="12" cy="12" r="9" /><path d="M12 7v6l4 2" /></>,
   log: <><path d="M5 4h14v16H5zM8 8h8M8 12h8M8 16h5" /></>,
   firmware: <><rect x="6" y="6" width="12" height="12" rx="2" /><path d="M9 1v3M15 1v3M9 20v3M15 20v3M1 9h3M1 15h3M20 9h3M20 15h3M10 10h4v4h-4z" /></>,

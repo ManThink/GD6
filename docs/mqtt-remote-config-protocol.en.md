@@ -840,7 +840,13 @@ Publish-RemoteConfig @{ request_id = 'get-station-001'; auth = $devicePassword; 
 Publish-RemoteConfig @{ request_id = 'get-status-001'; auth = $devicePassword; op = 'get'; domain = 'status'; data = @{} }
 Publish-RemoteConfig @{ request_id = 'get-cellular-status-001'; auth = $devicePassword; op = 'get'; domain = 'cellular_status'; data = @{} }
 Publish-RemoteConfig @{ request_id = 'get-mqtt-bridge-status-001'; auth = $devicePassword; op = 'get'; domain = 'mqtt_bridge_status'; data = @{} }
+Publish-RemoteConfig @{ request_id = 'get-wireguard-001'; auth = $devicePassword; op = 'get'; domain = 'wireguard'; data = @{} }
+Publish-RemoteConfig @{ request_id = 'get-wireguard-status-001'; auth = $devicePassword; op = 'get'; domain = 'wireguard_status'; data = @{} }
 ```
+
+> **WireGuard domains**:
+> - `domain: "wireguard"` supports `get` and `set`, persisted in `/spiffs/wireguard_config.json`, and hot-applies without rebooting. `get` never returns plaintext `private_key` or `peer.preshared_key`; instead it returns `private_key_set`, derived `public_key`, and `peer.preshared_key_set`. On `set`, omitted or empty secret strings preserve existing secrets, while `peer.clear_preshared_key: true` (or `peer.preshared_key: null`) clears a saved PSK. `peer.allowed_ips` accepts 1–8 IPv4 CIDRs (including `0.0.0.0/0` for full-tunnel mode).
+> - `domain: "wireguard_status"` is read-only (`set` returns `404`) and reports `enabled`, `state`, `peer_up`, `time_synced`, `interface_ip`, `public_key`, `endpoint`, `endpoint_ip`, `uplink`, `routing_mode`, `last_handshake_epoch`, `last_handshake_age_s`, `uptime_s`, `tx_bytes`, `rx_bytes`, `tx_packets`, `rx_packets`, `handshake_count`, and `last_error`.
 
 ### 8.3 Representative SET for All Six Configuration Domains
 

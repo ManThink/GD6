@@ -21,6 +21,7 @@
 #include "web_server.h"
 #include "cellular_4g.h"
 #include "net_route_mgr.h"
+#include "wireguard_vpn.h"
 #include "mqtt_bridge.h"
 #include "remote_config.h"
 #include "auth.h"
@@ -92,6 +93,12 @@ static void basicstation_run_task(void *arg)
     /* 等上行链路拿到 IP 才连 TTN（复用 pkt_fwd 同款 uplink 门）。 */
     while (!net_route_mgr_has_uplink()) {
         vTaskDelay(pdMS_TO_TICKS(1000));
+    }
+    if (wireguard_vpn_is_enabled()) {
+        ESP_LOGI(TAG, "waiting up to 15s for WireGuard before BasicStation");
+        if (!wireguard_vpn_wait_ready(15000)) {
+            ESP_LOGW(TAG, "WireGuard not ready within 15s; starting BasicStation fail-open");
+        }
     }
     ESP_LOGI(TAG, "uplink ready -- starting BasicStation station");
     basicstation_run();                 /* 正常不返回（aio_loop） */
@@ -183,9 +190,10 @@ void app_main(void)
     /* 共用电源轨已在 phase 0 冷上电；此处假设 LoRa/4G 已供电。W5500 在独立电源轨。 */
 
     net_route_mgr_init();
-    /* One-shot SNTP: fire on the first uplink IP (eth or ppp). */
+    /* One-shot SNTP: fire on the first uplink IP (eth, ppp, or sta). */
     esp_event_handler_register(IP_EVENT, IP_EVENT_ETH_GOT_IP, sntp_on_ip, NULL);
     esp_event_handler_register(IP_EVENT, IP_EVENT_PPP_GOT_IP, sntp_on_ip, NULL);
+    esp_event_handler_register(IP_EVENT, IP_EVENT_STA_GOT_IP, sntp_on_ip, NULL);
 
     esp_err_t eth_start = ethernet_w5500_start_from_config();
     if (eth_start != ESP_OK) {
@@ -208,6 +216,11 @@ void app_main(void)
     net_route_mgr_set_sta_netif(wifi_sta_get_netif());
     ESP_LOGI(TAG, "WiFi STA netif registered with route manager");
     net_route_mgr_reevaluate();
+    if (spiffs_ok) {
+        if (wireguard_vpn_init() != ESP_OK) {
+            ESP_LOGW(TAG, "wireguard_vpn_init failed; continuing without WireGuard");
+        }
+    }
     memory_diag_log("phase3_network_ready");
 
     /* ---- Phase 4: Web server ---- */
@@ -255,6 +268,12 @@ void app_main(void)
                     waited++;
                 }
                 ESP_LOGI(TAG, "uplink ready after %d s -- starting packet forwarder", waited);
+                if (wireguard_vpn_is_enabled()) {
+                    ESP_LOGI(TAG, "waiting up to 15s for WireGuard before packet forwarder");
+                    if (!wireguard_vpn_wait_ready(15000)) {
+                        ESP_LOGW(TAG, "WireGuard not ready within 15s; starting packet forwarder fail-open");
+                    }
+                }
                 /* Start the MQTT bridge before pkt_fwd. The bridge installs the
                  * weak hook that overrides pkt_fwd's UDP target when enabled; it
                  * MUST be live before lora_pkt_fwd_main() runs

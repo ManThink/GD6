@@ -1,5 +1,5 @@
 import { useApi } from '../../api/context';
-import type { CellularStatus } from '../../api/types';
+import type { CellularStatus, WireGuardStatus } from '../../api/types';
 import { useAuth } from '../../app/AuthProvider';
 import { usePageNavigation, type PageNavigate } from '../../app/PageNavigation';
 import type { RouteKey } from '../../app/routes';
@@ -10,6 +10,7 @@ import { Icon, type IconName } from '../../components/Icon';
 import { useToast } from '../../components/Toast';
 import { useAsyncResource } from '../../hooks/useAsyncResource';
 import { useI18n } from '../../i18n/I18nProvider';
+import { wireguardStatePresentation } from '../wireguard/WireGuardPage';
 import {
   cellularAsyncStateKey,
   cellularSummaryKey,
@@ -90,6 +91,24 @@ function CellularSummary({ state }: { state: ReturnType<typeof useAsyncResource<
   );
 }
 
+function WireGuardSummary({ state }: { state: ReturnType<typeof useAsyncResource<WireGuardStatus>> }) {
+  const { t } = useI18n();
+  if (state.status !== 'success') {
+    return <span className="gd-mut">{state.status === 'loading' ? t('async.loading') : t('network.notEnabled')}</span>;
+  }
+  const wg = state.data;
+  if (!wg.enabled) return <span className="gd-mut">{t('network.notEnabled')}</span>;
+  const pres = wireguardStatePresentation(wg.state);
+  return (
+    <>
+      {wg.interface_ip || '—'}{' '}
+      <span className="gd-mut">
+        {t(pres.key)} · {t(wg.routing_mode === 'full' ? 'wireguard.modeFull' : 'wireguard.modeSplit')}
+      </span>
+    </>
+  );
+}
+
 const QUICK_ROUTES = ['ethernet', 'lns', 'radio', 'logs'] as const satisfies readonly RouteKey[];
 type QuickRoute = (typeof QUICK_ROUTES)[number];
 
@@ -116,6 +135,11 @@ export function OverviewPage({ onNavigate: explicitNavigate }: OverviewPageProps
   const { t } = useI18n();
   const { pushToast } = useToast();
   const cellular = useAsyncResource((signal) => api.cellularStatus(signal), {
+    enabled: auth.status === 'authenticated',
+    isEmpty: (data) => data == null,
+    timeoutMs: 10_000,
+  });
+  const wireguard = useAsyncResource((signal) => api.wireguardStatus(signal), {
     enabled: auth.status === 'authenticated',
     isEmpty: (data) => data == null,
     timeoutMs: 10_000,
@@ -206,6 +230,7 @@ export function OverviewPage({ onNavigate: explicitNavigate }: OverviewPageProps
             <div className="gd-row"><span className="k gd-inline"><Icon name="wifi" />{t('network.wifiAp')}</span><span className="v">{wifi.started ? <>{wifi.ssid} · {wifi.ip || '—'} <span className="gd-mut">{wifi.connected_stations} {t('network.clients')}</span></> : t('common.state.disabled')}</span></div>
             <div className="gd-row"><span className="k gd-inline"><Icon name="wifi" />{t('network.wifiSta')}</span><span className="v">{wifi.sta_connected ? `${wifi.sta_ssid} · ${wifi.sta_ip || '—'} · ${wifi.sta_rssi} dBm` : t('network.notEnabled')}</span></div>
             <div className="gd-row"><span className="k gd-inline"><Icon name="cell" />{t('network.cellular')}</span><div className="v"><CellularSummary state={cellular} /></div></div>
+            <div className="gd-row"><span className="k gd-inline"><Icon name="vpn" />WireGuard</span><div className="v"><WireGuardSummary state={wireguard} /></div></div>
           </Card>
         </div>
         <Card title={<CardTitle icon="pulse">{t('overview.health')}</CardTitle>}>

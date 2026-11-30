@@ -30,6 +30,19 @@ export interface AuthState {
   using_default: boolean;
 }
 
+export interface DeviceInfo {
+  model: string;
+  gateway_id: string;
+  mac: string;
+  firmware: string;
+  build_date: string;
+  chip_model: string;
+  region: string;
+  driver: UplinkDriver;
+  uptime_seconds: number;
+  sdk_version: string;
+}
+
 export interface SystemStatus {
   uptime_seconds: number;
   free_heap: number;
@@ -434,4 +447,83 @@ export interface UploadResult {
   path?: string;
   size?: number;
   version?: string;
+}
+
+export interface WireGuardPeerConfig {
+  public_key: string;
+  preshared_key_set: boolean;
+  endpoint: string;
+  port: number;
+  allowed_ips: string[];
+  persistent_keepalive: number;
+}
+
+export interface WireGuardConfig {
+  enabled: boolean;
+  private_key_set: boolean;
+  public_key: string;
+  address: string;
+  listen_port: number;
+  mtu: number;
+  peer: WireGuardPeerConfig;
+}
+
+export interface WireGuardPeerUpdate {
+  public_key?: string;
+  preshared_key?: string;
+  clear_preshared_key?: boolean;
+  endpoint?: string;
+  port?: number;
+  allowed_ips?: string[];
+  persistent_keepalive?: number;
+}
+
+export interface WireGuardUpdate {
+  enabled?: boolean;
+  private_key?: string;
+  address?: string;
+  listen_port?: number;
+  mtu?: number;
+  peer?: WireGuardPeerUpdate;
+}
+
+export interface WireGuardApplyResult extends ApplyResult {
+  public_key?: string;
+}
+
+export type WireGuardState =
+  | 'disabled'
+  | 'waiting_uplink'
+  | 'waiting_time'
+  | 'resolving'
+  | 'connecting'
+  | 'connected'
+  | 'error'
+  | 'unknown';
+
+export interface WireGuardStatus {
+  enabled: boolean;
+  state: WireGuardState;
+  peer_up: boolean;
+  time_synced: boolean;
+  interface_ip: string;
+  public_key: string;
+  endpoint: string;
+  endpoint_ip: string;
+  uplink: string;
+  routing_mode: 'split' | 'full';
+  last_handshake_epoch: number;
+  last_handshake_age_s: number;
+  uptime_s: number;
+  tx_bytes: number;
+  rx_bytes: number;
+  tx_packets: number;
+  rx_packets: number;
+  handshake_count: number;
+  last_error: string;
+}
+
+export interface WireGuardKeypair {
+  private_key: string;
+  public_key: string;
 }

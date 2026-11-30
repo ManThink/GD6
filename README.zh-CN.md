@@ -13,6 +13,7 @@
 | 查硬件设计、物料和引脚 | [硬件工程](./hardware/GD61x.eprj2)、[BOM](./hardware/BOM_GD61x_V1.8.xls)、[硬件规格](#硬件规格) |
 | 编译固件或选择 LoRaWAN 区域 | [构建与烧录](#构建与烧录)、[区域模板](./data/regions/)、[构建脚本](./scripts/build_regions.py) |
 | 用浏览器烧录设备 | [串口烧录工具说明](./tools/flasher/README.md) |
+| 用 Windows 桌面端离线烧录 | [桌面端说明](./tools/flasher-desktop/README.md) · [图文使用说明书（Markdown）](./tools/flasher-desktop/MANUAL.md) · [Word 说明书（.docx）](./docs/GD6_Flasher桌面端使用说明书.docx) |
 | 修改 Web 控制台、运行前端测试 | [前端说明](./frontend/README.md)、[功能页面](./frontend/src/features/)、[界面翻译](./frontend/src/i18n/) |
 | 对接 MQTT 远程配置 | [完整联调协议](./docs/mqtt-remote-config-protocol.md) |
 | 查 REST API 或配置文件 | [配置方式](#配置方式)、[默认配置目录](./data/) |
@@ -249,6 +250,7 @@ Soft-AP SSID 正常情况下由 `/spiffs/global_conf.json` 中的 `gateway_conf.
 | 方法 | 路径 | 说明 |
 |------|------|------|
 | GET | `/api/status` | 系统 / 网络 / LoRa / SPIFFS 状态 |
+| GET | `/api/device/info` | 设备基础信息（无鉴权）：型号、Gateway ID、MAC、固件版本、构建时间、芯片、频段、上行驱动、运行时间、SDK 版本 |
 | POST | `/api/login` · `/api/logout` | 登录 / 登出 |
 | PUT | `/api/password` | 修改登录密码 |
 | GET | `/api/auth/state` | 登录态查询 |
@@ -258,6 +260,7 @@ Soft-AP SSID 正常情况下由 `/spiffs/global_conf.json` 中的 `gateway_conf.
 | GET/PUT | `/api/wifi` · GET `/api/wifi/scan` | WiFi 配置 / 扫描 |
 | GET/PUT | `/api/lora` | LoRa 网关配置（PUT 活重启 pkt_fwd） |
 | GET/PUT · GET | `/api/cellular` · `/api/cellular/status` | 4G 配置 / 实时状态 |
+| GET/PUT · GET · POST | `/api/wireguard` · `/api/wireguard/status` · `/api/wireguard/keygen` | WireGuard VPN 配置 / 实时状态 / 密钥对生成（支持子网分流与 `0.0.0.0/0` 全局模式，多上行自动漫游） |
 | GET/PUT · GET · POST/DELETE | `/api/mqtt_bridge{,/status,/cert}` | MQTT 桥配置 / 状态 / 证书 |
 | GET/PUT · GET · POST/DELETE | `/api/remote_config{,/status,/cert}` | 远程配置通道设置 / 状态 / 证书 |
 | GET | `/api/station` | BasicStation 状态 |

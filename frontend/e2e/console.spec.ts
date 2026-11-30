@@ -7,7 +7,7 @@ const routes = [
   ['overview', '概览', '.overview-page .wc-quick'], ['lns', 'LoRaWAN NS', '#lns-vendor'],
   ['radio', '无线参数', '#radio-plan'], ['netstatus', '网络状态', '.interface-card'],
   ['ethernet', '有线网口 Ethernet', '.network-config-page .wc-seg'], ['wifi', 'Wi-Fi', '[role="group"][aria-label="模式"]'],
-  ['cellular', '蜂窝 Cellular', '[data-testid="cellular-primary-row"]'], ['ntp', '时间同步', '#ntp-server-0'],
+  ['cellular', '蜂窝 Cellular', '[data-testid="cellular-primary-row"]'], ['wireguard', 'WireGuard VPN', '#wg-endpoint'], ['ntp', '时间同步', '#ntp-server-0'],
   ['logs', '系统日志', '[role="log"]'],
   ['firmware', '固件升级', '[data-testid="upload-input"]'], ['files', '文件系统', '#files-prefix'],
   ['users', '用户安全', '#users-current'], ['remote', '远程配置', '#remote-broker'],
@@ -344,7 +344,7 @@ test('四种语言切换无缺失键标记', async ({ page }) => {
   }
 });
 
-test('登录并逐页显示 13 个具名路由', async ({ page }, testInfo) => {
+test('登录并逐页显示 14 个具名路由', async ({ page }, testInfo) => {
   await page.goto('/');
   await capture(page, testInfo.outputPath('login.png'));
   await page.getByLabel('访问密码').fill('wifi!0804');

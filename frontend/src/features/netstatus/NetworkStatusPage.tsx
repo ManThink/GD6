@@ -1,5 +1,5 @@
 import { useApi } from '../../api/context';
-import type { CellularStatus, EthernetStatus, WifiStatus } from '../../api/types';
+import type { CellularStatus, EthernetStatus, WifiStatus, WireGuardStatus } from '../../api/types';
 import { useAuth } from '../../app/AuthProvider';
 import { usePageNavigation, type PageNavigate } from '../../app/PageNavigation';
 import type { RouteKey } from '../../app/routes';
@@ -8,6 +8,7 @@ import { StatusPill } from '../../components/Form';
 import { Icon, type IconName } from '../../components/Icon';
 import { useAsyncResource, type AsyncResourceState } from '../../hooks/useAsyncResource';
 import { useI18n } from '../../i18n/I18nProvider';
+import { wireguardStatePresentation } from '../wireguard/WireGuardPage';
 import { cellularAsyncStateKey, cellularRegistrationKey, cellularSimKey, dhcpModeKey, technicalErrorDetail } from './cellularPresentation';
 
 interface LinkCardProps {
@@ -70,6 +71,41 @@ function CellularCard({ state, active, onNavigate }: { state: AsyncResourceState
   ]} onNavigate={onNavigate} />;
 }
 
+function WireGuardCard({ state, onNavigate }: { state: AsyncResourceState<WireGuardStatus>; onNavigate: (route: RouteKey) => void }) {
+  const { t } = useI18n();
+  if (state.status !== 'success') {
+    return (
+      <LinkCard
+        title="WireGuard"
+        icon="vpn"
+        route="wireguard"
+        active={false}
+        ipLabel={t('wireguard.tunnelIp')}
+        rows={[[t('network.state'), state.status === 'loading' ? t('async.loading') : t('network.notEnabled')]]}
+        onNavigate={onNavigate}
+      />
+    );
+  }
+  const wg = state.data;
+  const pres = wireguardStatePresentation(wg.state);
+  return (
+    <LinkCard
+      title="WireGuard"
+      icon="vpn"
+      route="wireguard"
+      active={false}
+      ipLabel={t('wireguard.tunnelIp')}
+      ip={wg.enabled ? wg.interface_ip : undefined}
+      rows={[
+        [t('network.state'), t(pres.key)],
+        [t('wireguard.routingMode'), wg.enabled ? t(wg.routing_mode === 'full' ? 'wireguard.modeFull' : 'wireguard.modeSplit') : '—'],
+        [t('wireguard.endpoint'), wg.enabled ? (wg.endpoint || '—') : '—'],
+      ]}
+      onNavigate={onNavigate}
+    />
+  );
+}
+
 export interface NetworkStatusPageProps {
   onNavigate?: PageNavigate;
 }
@@ -85,9 +121,15 @@ export function NetworkStatusPage({ onNavigate: explicitNavigate }: NetworkStatu
     isEmpty: (data) => data == null,
     timeoutMs: 10_000,
   });
+  const wireguard = useAsyncResource((signal) => api.wireguardStatus(signal), {
+    enabled: auth.status === 'authenticated',
+    isEmpty: (data) => data == null,
+    timeoutMs: 10_000,
+  });
   const refreshAll = () => {
     refresh();
     cellular.retry();
+    wireguard.retry();
   };
 
   if (!status) {
@@ -112,6 +154,7 @@ export function NetworkStatusPage({ onNavigate: explicitNavigate }: NetworkStatu
         <EthernetCard ethernet={ethernet} active={active === 'eth'} onNavigate={onNavigate} />
         <WifiCard wifi={wifi} active={active === 'sta'} onNavigate={onNavigate} />
         <CellularCard state={cellular} active={active === 'cell'} onNavigate={onNavigate} />
+        <WireGuardCard state={wireguard} onNavigate={onNavigate} />
       </div>
 
       <section className="card interface-card">
@@ -121,6 +164,7 @@ export function NetworkStatusPage({ onNavigate: explicitNavigate }: NetworkStatu
           <tr><td><b>AP</b> <span className="gd-mut">{t('network.hotspot')}</span></td><td><StatusPill kind={wifi.started ? 'success' : 'neutral'}>{wifi.started ? 'UP' : 'DOWN'}</StatusPill></td><td className="mono">{wifi.ip || '—'}</td><td className="mono">255.255.255.0</td><td className="mono">—</td><td>{wifi.started ? `${wifi.ssid} · ${wifi.connected_stations} ${t('network.clients')}` : t('network.notStarted')}</td></tr>
           <tr><td><b>STA</b> <span className="gd-mut">{t('network.wifiUplink')}</span></td><td><StatusPill kind={wifi.sta_connected ? 'success' : 'neutral'}>{wifi.sta_connected ? 'UP' : 'DOWN'}</StatusPill></td><td className="mono">{wifi.sta_ip || '—'}</td><td className="mono">—</td><td className="mono">—</td><td>{wifi.sta_connected ? `${wifi.sta_ssid} · ${wifi.sta_rssi} dBm` : t('network.notEnabled')}</td></tr>
           <tr><td><b>PPP</b> <span className="gd-mut">4G</span></td><td><StatusPill kind={cell?.ppp_connected ? 'success' : 'neutral'}>{cell?.ppp_connected ? 'UP' : 'DOWN'}</StatusPill></td><td className="mono">{cell?.ip || '—'}</td><td className="mono">{cell?.netmask || '—'}</td><td className="mono">{cell?.gateway || '—'}</td><td>{cellularNote}</td></tr>
+          <tr><td><b>WG0</b> <span className="gd-mut">WireGuard</span></td><td><StatusPill kind={wireguard.status === 'success' && wireguard.data.peer_up ? 'success' : 'neutral'}>{wireguard.status === 'success' && wireguard.data.peer_up ? 'UP' : 'DOWN'}</StatusPill></td><td className="mono">{wireguard.status === 'success' && wireguard.data.enabled ? (wireguard.data.interface_ip || '—') : '—'}</td><td className="mono">{wireguard.status === 'success' && wireguard.data.enabled ? '255.255.255.255' : '—'}</td><td className="mono">{wireguard.status === 'success' && wireguard.data.enabled ? (wireguard.data.endpoint_ip || '—') : '—'}</td><td>{wireguard.status === 'success' ? (wireguard.data.enabled ? `${t(wireguardStatePresentation(wireguard.data.state).key)} · ${t(wireguard.data.routing_mode === 'full' ? 'wireguard.modeFull' : 'wireguard.modeSplit')}` : t('network.notEnabled')) : t('async.loading')}</td></tr>
         </tbody></table></div>
       </section>
     </div>

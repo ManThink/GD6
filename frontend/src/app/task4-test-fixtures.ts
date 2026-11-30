@@ -1,7 +1,7 @@
 import { vi } from 'vitest';
 
 import type { GatewayApi } from '../api/endpoints';
-import type { CellularStatus, GatewayStatus } from '../api/types';
+import type { CellularStatus, GatewayStatus, WireGuardStatus } from '../api/types';
 
 const unavailable = async (): Promise<never> => {
   throw new Error('Unexpected API call');
@@ -17,6 +17,7 @@ export function createGatewayApiStub(overrides: Partial<GatewayApi> = {}): Gatew
     authState: vi.fn(unavailable),
     setPassword: vi.fn(unavailable),
     status: vi.fn(unavailable),
+    deviceInfo: vi.fn(unavailable),
     getEthernet: vi.fn(unavailable),
     putEthernet: vi.fn(unavailable),
     getNtp: vi.fn(unavailable),
@@ -32,6 +33,10 @@ export function createGatewayApiStub(overrides: Partial<GatewayApi> = {}): Gatew
     getCellular: vi.fn(unavailable),
     putCellular: vi.fn(unavailable),
     cellularStatus: vi.fn(unavailable),
+    getWireGuard: vi.fn(unavailable),
+    putWireGuard: vi.fn(unavailable),
+    wireguardStatus: vi.fn(async () => WIREGUARD_STATUS_FIXTURE),
+    wireguardKeygen: vi.fn(unavailable),
     getBridge: vi.fn(unavailable),
     putBridge: vi.fn(unavailable),
     bridgeStatus: vi.fn(unavailable),
@@ -121,4 +126,26 @@ export const CELLULAR_FIXTURE: CellularStatus = {
   ip: '10.23.45.67',
   netmask: '255.255.255.255',
   gateway: '10.64.64.64',
+};
+
+export const WIREGUARD_STATUS_FIXTURE: WireGuardStatus = {
+  enabled: false,
+  state: 'disabled',
+  peer_up: false,
+  time_synced: true,
+  interface_ip: '',
+  public_key: '',
+  endpoint: '',
+  endpoint_ip: '',
+  uplink: 'eth',
+  routing_mode: 'split',
+  last_handshake_epoch: 0,
+  last_handshake_age_s: -1,
+  uptime_s: 0,
+  tx_bytes: 0,
+  rx_bytes: 0,
+  tx_packets: 0,
+  rx_packets: 0,
+  handshake_count: 0,
+  last_error: '',
 };

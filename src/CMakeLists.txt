@@ -19,6 +19,7 @@ idf_component_register(
         ${CMAKE_SOURCE_DIR}/.embed_gen/mqtt_bridge_config.json
         ${CMAKE_SOURCE_DIR}/.embed_gen/remote_config.json
         ${CMAKE_SOURCE_DIR}/.embed_gen/ntp_config.json
+        ${CMAKE_SOURCE_DIR}/.embed_gen/wireguard_config.json
     REQUIRES
         esp_eth
         esp_netif
@@ -40,6 +41,7 @@ idf_component_register(
         packet_forwarder
         basicstation
         esp_modem
+        esp_wireguard
         mqtt
         esp_timer
         mbedtls

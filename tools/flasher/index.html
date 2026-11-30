@@ -29,8 +29,8 @@
   --radius:11px;
   --radius-sm:8px;
   --shadow:0 1px 2px rgba(20,24,28,.04), 0 6px 20px -12px rgba(20,24,28,.18);
-  --mono:'JetBrains Mono',ui-monospace,SFMono-Regular,Menlo,monospace;
-  --sans:'Manrope',system-ui,-apple-system,sans-serif;
+  --mono:'JetBrains Mono','Cascadia Mono','Consolas',ui-monospace,SFMono-Regular,Menlo,monospace;
+  --sans:'Manrope','Segoe UI','Microsoft YaHei UI',system-ui,-apple-system,sans-serif;
 }
 *{box-sizing:border-box}
 html,body{margin:0;height:100%}
@@ -325,6 +325,31 @@ input.addr{width:100%;appearance:none;background:var(--panel-2);border:1px solid
 .uchip .role.operator{color:var(--info)}
 #nav-admin.hide{display:none}
 .hidden{display:none !important}
+.desktop-only,.desktop-only-inline,.desktop-only-block{display:none !important}
+body.desktop .desktop-only{display:flex !important}
+body.desktop .desktop-only-inline{display:inline-flex !important}
+body.desktop .desktop-only-block{display:block !important}
+.port-picker{flex-direction:column;gap:6px;margin-bottom:12px}
+.port-picker-row{display:flex;gap:8px;align-items:center}
+.port-picker-row .select-wrap{flex:1;min-width:0}
+.port-picker-row .itool{width:38px;height:38px;flex:none}
+.local-dir-bar{align-items:center;justify-content:space-between;gap:12px;padding:10px 12px;margin-bottom:14px;
+  background:var(--panel-2);border:1px solid var(--line);border-radius:var(--radius-sm)}
+.local-dir-ic{width:30px;height:30px;border-radius:7px;background:var(--accent-soft);color:var(--accent-ink);
+  display:grid;place-items:center;flex:none}
+.local-dir-ic svg{width:16px;height:16px}
+.local-dir-meta{min-width:0;flex:1;display:flex;flex-direction:column;gap:2px}
+.local-dir-path{font-family:var(--mono);font-size:12px;color:var(--ink);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.local-dir-path.empty{font-family:var(--sans);color:var(--muted)}
+.local-dir-stats{font-family:var(--mono);font-size:11px;color:var(--accent-ink);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.full-select-row{display:flex;gap:8px;align-items:center}
+.full-select-row .select-wrap{flex:1;min-width:0}
+.full-drop-hint{margin-top:6px;font-size:11.5px;color:var(--muted)}
+#full-flash-panel.dragover{background:var(--accent-soft-2);border-radius:var(--radius-sm);outline:1.5px dashed var(--accent);outline-offset:4px}
+.filecell-desktop{display:flex;gap:6px;align-items:center}
+.filecell-desktop .select-wrap{flex:1;min-width:0}
+.row-browse{width:36px;height:36px;padding:0;flex:none}
+.row-browse svg{width:15px;height:15px}
 .foot-note{font-family:var(--mono);font-size:11px;color:var(--faint);text-align:center;margin-top:26px;line-height:1.7}
 .foot-note a{color:var(--accent-ink);text-decoration:none}
 </style>
@@ -337,7 +362,7 @@ input.addr{width:100%;appearance:none;background:var(--panel-2);border:1px solid
       <div class="mark"></div>
       <div class="titles">
         <div class="t1" data-i18n="app_name">ESP 串口烧录工具</div>
-        <div class="t2">esptool-js · WebSerial · ESP32 / S2 / S3 / C3 / C6 / H2</div>
+        <div class="t2" id="brand-sub">esptool-js · WebSerial · ESP32 / S2 / S3 / C3 / C6 / H2</div>
       </div>
     </div>
     <div class="top-actions">
@@ -370,9 +395,22 @@ input.addr{width:100%;appearance:none;background:var(--panel-2);border:1px solid
       <div class="card">
         <div class="card-h">
           <div class="ht"><span class="idx">01</span><span data-i18n="c_conn">连接设备</span></div>
-          <div class="hsub">Web Serial</div>
+          <div class="hsub" id="conn-sub">Web Serial</div>
         </div>
         <div class="card-b">
+          <div class="field port-picker desktop-only" id="desktop-port-picker">
+            <label for="port-select" data-i18n="f_port">串口设备</label>
+            <div class="port-picker-row">
+              <div class="select-wrap">
+                <select id="port-select">
+                  <option value="">正在扫描串口…</option>
+                </select>
+              </div>
+              <button class="itool" id="btn-refresh-ports" type="button" title="Refresh COM ports">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1"><path d="M21 12a9 9 0 1 1-2.64-6.36M21 3v6h-6"/></svg>
+              </button>
+            </div>
+          </div>
           <div class="conn-row">
             <div class="field">
               <label data-i18n="f_baud">连接波特率</label>
@@ -436,6 +474,19 @@ input.addr{width:100%;appearance:none;background:var(--panel-2);border:1px solid
           </button>
         </div>
         <div class="card-b">
+          <div class="local-dir-bar desktop-only" id="local-dir-bar">
+            <div class="local-dir-ic">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 7v10a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2V9a2 2 0 0 0-2-2h-7L9.6 4.6A2 2 0 0 0 8.2 4H5a2 2 0 0 0-2 2Z"/></svg>
+            </div>
+            <div class="local-dir-meta">
+              <div class="local-dir-path empty" id="local-dir-path" data-i18n="dir_none">尚未选择固件目录（可直接浏览或拖拽 .bin 文件）</div>
+              <div class="local-dir-stats" id="local-dir-stats"></div>
+            </div>
+            <button class="btn" id="btn-pick-dir" type="button" style="padding:7px 12px;font-size:12px">
+              <span data-i18n="b_pick_dir">选择固件目录…</span>
+            </button>
+          </div>
+
           <div class="flash-mode" role="radiogroup" aria-label="Flash mode">
             <label><input type="radio" name="flash-mode" id="mode-full" value="full" checked><span data-i18n="mode_full">完全烧录</span></label>
             <label><input type="radio" name="flash-mode" id="mode-partition" value="partition"><span data-i18n="mode_partition">分区烧录</span></label>
@@ -443,7 +494,13 @@ input.addr{width:100%;appearance:none;background:var(--panel-2);border:1px solid
 
           <div id="full-flash-panel">
             <label for="full-image-select" data-i18n="full_image">Region 完整镜像</label>
-            <div class="select-wrap"><select id="full-image-select"><option value="">选择完整镜像…</option></select></div>
+            <div class="full-select-row">
+              <div class="select-wrap"><select id="full-image-select"><option value="">选择完整镜像…</option></select></div>
+              <button class="btn desktop-only-inline" id="btn-pick-full" type="button" style="padding:9px 12px;font-size:12px">
+                <span data-i18n="b_browse_bin">浏览 .bin…</span>
+              </button>
+            </div>
+            <div class="full-drop-hint desktop-only-block" data-i18n="full_drop_hint">支持直接选择本地 8MiB .bin 或拖拽到此处</div>
             <p class="full-warning" data-i18n="full_warning">将擦除整片 8MB Flash，包括 NVS 和旧配置。</p>
           </div>
 
@@ -590,7 +647,7 @@ input.addr{width:100%;appearance:none;background:var(--panel-2);border:1px solid
   </div>
 
   <div class="foot-note">
-    <span data-i18n="foot">基于 Espressif esptool-js · 固件不会上传到任何服务器，全部在你的浏览器本地完成</span><br>
+    <span id="foot-text" data-i18n="foot">基于 Espressif esptool-js · 固件不会上传到任何服务器，全部在你的浏览器本地完成</span><br>
     <span id="lib-status">esptool-js v0.5.7</span>
   </div>
 

@@ -9,6 +9,7 @@ import type {
   CellularStatus,
   CellularUpdate,
   CertKind,
+  DeviceInfo,
   EthernetConfig,
   EthernetUpdate,
   NtpConfig,
@@ -32,6 +33,11 @@ import type {
   WifiScanResponse,
   WifiStationUpdate,
   WifiUpdate,
+  WireGuardApplyResult,
+  WireGuardConfig,
+  WireGuardKeypair,
+  WireGuardStatus,
+  WireGuardUpdate,
 } from './types';
 
 export interface GatewayApi {
@@ -43,6 +49,7 @@ export interface GatewayApi {
   authState(): Promise<AuthState>;
   setPassword(currentPassword: string, newPassword: string): Promise<{ ok: boolean }>;
   status(signal?: AbortSignal): Promise<GatewayStatus>;
+  deviceInfo(signal?: AbortSignal): Promise<DeviceInfo>;
   getEthernet(signal?: AbortSignal): Promise<EthernetConfig>;
   putEthernet(body: EthernetUpdate): Promise<ApplyResult>;
   getNtp(signal?: AbortSignal): Promise<NtpConfig>;
@@ -58,6 +65,10 @@ export interface GatewayApi {
   getCellular(signal?: AbortSignal): Promise<CellularConfig>;
   putCellular(body: CellularUpdate): Promise<ApplyResult>;
   cellularStatus(signal?: AbortSignal): Promise<CellularStatus>;
+  getWireGuard(signal?: AbortSignal): Promise<WireGuardConfig>;
+  putWireGuard(body: WireGuardUpdate): Promise<WireGuardApplyResult>;
+  wireguardStatus(signal?: AbortSignal): Promise<WireGuardStatus>;
+  wireguardKeygen(): Promise<WireGuardKeypair>;
   getBridge(signal?: AbortSignal): Promise<BridgeConfig>;
   putBridge(body: BridgeUpdate): Promise<ApplyResult>;
   bridgeStatus(signal?: AbortSignal): Promise<BridgeStatus>;
@@ -103,6 +114,14 @@ function cleanStation(body: StationUpdate): StationUpdate {
   return clean;
 }
 
+function cleanWireGuard(body: WireGuardUpdate): WireGuardUpdate {
+  const clean = omitBlank(body, ['private_key']);
+  if (clean.peer) {
+    clean.peer = omitBlank(clean.peer, ['preshared_key']);
+  }
+  return clean;
+}
+
 export function createGatewayApi(client: ApiClient): GatewayApi {
   const certPut = (base: string, kind: CertKind, data: ArrayBuffer) =>
     client.request<{ uploaded: boolean }>({ method: 'POST', path: `${base}?kind=${kind}`, body: data });
@@ -123,6 +142,7 @@ export function createGatewayApi(client: ApiClient): GatewayApi {
         json: { current_password: currentPassword, new_password: newPassword },
       }),
     status: (signal) => client.request({ method: 'GET', path: '/api/status', signal }),
+    deviceInfo: (signal) => client.request({ method: 'GET', path: '/api/device/info', signal }),
     getEthernet: (signal) => client.request({ method: 'GET', path: '/api/ethernet', signal }),
     putEthernet: (body) => client.request({ method: 'PUT', path: '/api/ethernet', json: body }),
     getNtp: (signal) => client.request({ method: 'GET', path: '/api/ntp', signal }),
@@ -140,6 +160,11 @@ export function createGatewayApi(client: ApiClient): GatewayApi {
     putCellular: (body) =>
       client.request({ method: 'PUT', path: '/api/cellular', json: omitBlank(body, ['password', 'pin']) }),
     cellularStatus: (signal) => client.request({ method: 'GET', path: '/api/cellular/status', signal }),
+    getWireGuard: (signal) => client.request({ method: 'GET', path: '/api/wireguard', signal }),
+    putWireGuard: (body) =>
+      client.request({ method: 'PUT', path: '/api/wireguard', json: cleanWireGuard(body) }),
+    wireguardStatus: (signal) => client.request({ method: 'GET', path: '/api/wireguard/status', signal }),
+    wireguardKeygen: () => client.request({ method: 'POST', path: '/api/wireguard/keygen' }),
     getBridge: (signal) => client.request({ method: 'GET', path: '/api/mqtt_bridge', signal }),
     putBridge: (body) =>
       client.request({ method: 'PUT', path: '/api/mqtt_bridge', json: omitBlank(body, ['password']) }),

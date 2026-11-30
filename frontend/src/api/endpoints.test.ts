@@ -11,13 +11,14 @@ const stationServerAuth: StationAuth = 'server';
 
 const operations = [
   ['POST', '/api/login'], ['POST', '/api/logout'], ['GET', '/api/auth/state'], ['PUT', '/api/password'],
-  ['GET', '/api/status'],
+  ['GET', '/api/status'], ['GET', '/api/device/info'],
   ['GET', '/api/ethernet'], ['PUT', '/api/ethernet'], ['POST', '/api/ethernet/power'],
   ['GET', '/api/ntp'], ['PUT', '/api/ntp'],
   ['GET', '/api/wifi'], ['PUT', '/api/wifi'], ['GET', '/api/wifi/scan'],
   ['GET', '/api/lora'], ['PUT', '/api/lora'],
   ['GET', '/api/station'], ['PUT', '/api/station'],
   ['GET', '/api/cellular'], ['PUT', '/api/cellular'], ['GET', '/api/cellular/status'],
+  ['GET', '/api/wireguard'], ['PUT', '/api/wireguard'], ['GET', '/api/wireguard/status'], ['POST', '/api/wireguard/keygen'],
   ['GET', '/api/mqtt_bridge'], ['PUT', '/api/mqtt_bridge'], ['GET', '/api/mqtt_bridge/status'],
   ['POST', '/api/mqtt_bridge/cert?kind=ca'], ['DELETE', '/api/mqtt_bridge/cert?kind=ca'],
   ['GET', '/api/remote_config'], ['PUT', '/api/remote_config'], ['GET', '/api/remote_config/status'],
@@ -36,7 +37,7 @@ describe('createGatewayApi', () => {
     client = new ApiClient();
   });
 
-  it('exposes the exact 38 firmware operations', async () => {
+  it('exposes the exact 43 firmware operations', async () => {
     const request = vi.spyOn(client, 'request').mockResolvedValue({} as never);
     const upload = vi.spyOn(client, 'upload').mockResolvedValue({} as never);
     const api = createGatewayApi(client);
@@ -50,6 +51,7 @@ describe('createGatewayApi', () => {
     await api.authState();
     await api.setPassword('current-password', 'new-password');
     await api.status();
+    await api.deviceInfo();
     await api.getEthernet();
     await api.putEthernet({ is_dhcp: true });
     await api.ethernetPower('cycle');
@@ -65,6 +67,10 @@ describe('createGatewayApi', () => {
     await api.getCellular();
     await api.putCellular({ enabled: true });
     await api.cellularStatus();
+    await api.getWireGuard();
+    await api.putWireGuard({ enabled: false });
+    await api.wireguardStatus();
+    await api.wireguardKeygen();
     await api.getBridge();
     await api.putBridge({ enabled: true });
     await api.bridgeStatus();
@@ -102,12 +108,46 @@ describe('createGatewayApi', () => {
       current_password: 'current-password',
       new_password: 'new-password',
     });
-    expect(request.mock.calls[7]![0].json).toEqual({ action: 'cycle' });
-    expect(request.mock.calls[23]![0].body).toBe(bytes);
-    expect(request.mock.calls[30]![0].json).toEqual({ type: 'system' });
-    expect(request.mock.calls[33]![0].responseType).toBe('blob');
+    expect(request.mock.calls[8]![0].json).toEqual({ action: 'cycle' });
+    expect(request.mock.calls[28]![0].body).toBe(bytes);
+    expect(request.mock.calls[35]![0].json).toEqual({ type: 'system' });
+    expect(request.mock.calls[38]![0].responseType).toBe('blob');
     expect(upload.mock.calls[0]![0]).toMatchObject({ data: bytes, onProgress: progress, signal: fsController.signal });
     expect(upload.mock.calls[1]![0]).toMatchObject({ data: bytes, onProgress: progress, signal: firmwareController.signal });
+  });
+
+  it('fetches public device info without requiring a stored token', async () => {
+    const payload = {
+      model: 'GD618',
+      gateway_id: '5a53012a00000288',
+      mac: '5a:53:01:2a:02:88',
+      firmware: '1.1.4',
+      build_date: 'Nov 27 2026 10:30:00',
+      chip_model: 'ESP32-S3',
+      region: 'AS923',
+      driver: 'pktfwd' as const,
+      uptime_seconds: 120,
+      sdk_version: 'v5.5.3',
+    };
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+      new Response(JSON.stringify(payload), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      }),
+    );
+    const controller = new AbortController();
+    const api = createGatewayApi(client);
+
+    const info = await api.deviceInfo(controller.signal);
+
+    expect(info).toEqual(payload);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    const [path, init] = fetchMock.mock.calls[0]!;
+    expect(path).toBe('/api/device/info');
+    expect(init?.method).toBe('GET');
+    expect(init?.signal).toBe(controller.signal);
+    expect((init?.headers as Headers).has('Authorization')).toBe(false);
+    fetchMock.mockRestore();
   });
 
   it('uses the same certificate helpers for every certificate kind', async () => {

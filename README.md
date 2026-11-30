@@ -11,6 +11,7 @@ An ESP32-S3 LoRaWAN gateway with an SX1302 concentrator, dual SX1250 RF front en
 | Hardware, pins, and features | [Hardware guide](./README.en.md#hardware-specifications) | [hardware/](./hardware/), [BOM](./hardware/BOM_GD61x_V1.8.xls), [GD6.png](./GD6.png) |
 | Build, select a region, and flash | [Build and flash](./README.en.md#building-and-flashing) | [platformio.ini](./platformio.ini), [scripts/](./scripts/), [data/regions/](./data/regions/) |
 | Browser serial flashing | [Serial flasher](./tools/flasher/README.en.md) | [tools/flasher/](./tools/flasher/) |
+| Windows desktop flashing | [Desktop flasher](./tools/flasher-desktop/README.en.md) · [Illustrated Manual](./tools/flasher-desktop/MANUAL.en.md) · [Word (.docx)](./docs/GD6_Flasher_Desktop_User_Manual_EN.docx) | [tools/flasher-desktop/](./tools/flasher-desktop/) |
 | Develop the web console | [Frontend guide](./frontend/README.en.md) | [frontend/src/](./frontend/src/), [frontend/e2e/](./frontend/e2e/) |
 | Configure remotely over MQTT | [Integration protocol](./docs/mqtt-remote-config-protocol.en.md) | [remote_config.c](./src/remote_config.c), [config_rpc.c](./src/config_rpc.c) |
 | REST API and defaults | [Configuration](./README.en.md#configuration) | [web_server.c](./src/web_server.c), [data/](./data/) |
@@ -42,7 +43,8 @@ gd6-open/
 │   ├── regions/                   # Regional defaults
 │   └── web/                       # Generated frontend files
 ├── scripts/                       # Build and test scripts
-├── tools/flasher/                 # Standalone serial flasher
+├── tools/flasher/                 # Standalone browser serial flasher
+├── tools/flasher-desktop/         # Offline Windows desktop flasher (Electron)
 ├── include/                       # Reserved project headers
 ├── lib/                           # Reserved private libraries
 ├── platformio.ini                 # Firmware build configuration

@@ -13,6 +13,7 @@ The build stack is **PlatformIO + ESP-IDF** (`framework = espidf`, with the plat
 | Find hardware design, parts, and pin assignments | [Hardware project](./hardware/GD61x.eprj2), [BOM](./hardware/BOM_GD61x_V1.8.xls), [hardware specifications](#hardware-specifications) |
 | Build firmware or select a LoRaWAN region | [Building and flashing](#building-and-flashing), [regional templates](./data/regions/), [build script](./scripts/build_regions.py) |
 | Flash a device from a browser | [Serial flasher guide](./tools/flasher/README.en.md) |
+| Flash offline with the Windows desktop app | [Desktop flasher guide](./tools/flasher-desktop/README.en.md), [Illustrated Manual (Markdown)](./tools/flasher-desktop/MANUAL.en.md), [Word Manual (.docx)](./docs/GD6_Flasher_Desktop_User_Manual_EN.docx) |
 | Modify the web console or run frontend tests | [Frontend guide](./frontend/README.en.md), [feature pages](./frontend/src/features/), [UI translations](./frontend/src/i18n/) |
 | Integrate remote configuration over MQTT | [Full integration protocol](./docs/mqtt-remote-config-protocol.en.md) |
 | Find REST APIs or configuration files | [Configuration](#configuration), [default configuration directory](./data/) |
@@ -250,6 +251,7 @@ Pages include System Overview, Ethernet, WiFi, LNS/LoRa Server, Band and Radio, 
 | Method | Path | Description |
 |--------|------|-------------|
 | GET | `/api/status` | System, network, LoRa, and SPIFFS status |
+| GET | `/api/device/info` | Public device info (no auth): model, Gateway ID, MAC, firmware version, build date, chip model, region, uplink driver, uptime, and SDK version |
 | POST | `/api/login` · `/api/logout` | Log in / log out |
 | PUT | `/api/password` | Change the login password |
 | GET | `/api/auth/state` | Query authentication state |
@@ -259,6 +261,7 @@ Pages include System Overview, Ethernet, WiFi, LNS/LoRa Server, Band and Radio, 
 | GET/PUT | `/api/wifi` · GET `/api/wifi/scan` | WiFi configuration / scan |
 | GET/PUT | `/api/lora` | LoRa gateway configuration; PUT live-restarts pkt_fwd |
 | GET/PUT · GET | `/api/cellular` · `/api/cellular/status` | 4G configuration / live status |
+| GET/PUT · GET · POST | `/api/wireguard` · `/api/wireguard/status` · `/api/wireguard/keygen` | WireGuard VPN configuration / live status / keypair generation (split & `0.0.0.0/0` full tunnel, automatic uplink roaming) |
 | GET/PUT · GET · POST/DELETE | `/api/mqtt_bridge{,/status,/cert}` | MQTT bridge configuration / status / certificate |
 | GET/PUT · GET · POST/DELETE | `/api/remote_config{,/status,/cert}` | Remote-configuration channel settings / status / certificate |
 | GET | `/api/station` | BasicStation status |

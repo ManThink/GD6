@@ -28,6 +28,9 @@
 #include "basicstation.h"
 #include "cellular_4g.h"
 #include "net_route_mgr.h"
+#include "wireguard_config.h"
+#include "wireguard_vpn.h"
+#include "esp_wireguard.h"
 #include "mqtt_bridge.h"
 #include "mqtt_bridge_config.h"
 #include "ota_update.h"
@@ -1705,6 +1708,318 @@ json_failure:
     return respond_err(resp, status, 500, "out of memory");
 }
 
+static bool json_number_to_int_range(JSON_Object *o, const char *key,
+                                     int min_v, int max_v, int *out)
+{
+    JSON_Value *v = json_object_get_value(o, key);
+    if (!v || json_value_get_type(v) != JSONNumber) return false;
+    double d = json_object_get_number(o, key);
+    if (!isfinite(d) || floor(d) != d || d < (double)min_v || d > (double)max_v) return false;
+    *out = (int)d;
+    return true;
+}
+
+static esp_err_t cr_wireguard_get(char **resp, int *status)
+{
+    wireguard_config_t cfg;
+    wireguard_config_load(&cfg);
+
+    JSON_Value *res = json_value_init_object();
+    JSON_Value *peer_v = json_value_init_object();
+    JSON_Value *allowed_v = json_value_init_array();
+    if (!res || !peer_v || !allowed_v) {
+        json_value_free(res);
+        json_value_free(peer_v);
+        json_value_free(allowed_v);
+        return respond_err(resp, status, 500, "out of memory");
+    }
+
+    JSON_Object *o = json_value_get_object(res);
+    JSON_Object *p = json_value_get_object(peer_v);
+    JSON_Array *arr = json_value_get_array(allowed_v);
+
+    char local_pub[WIREGUARD_KEY_B64_BUF] = {0};
+    if (cfg.private_key[0] != '\0') {
+        (void)esp_wireguard_derive_public_key(cfg.private_key, local_pub);
+    }
+
+    json_object_set_boolean(o, "enabled", cfg.enabled);
+    json_object_set_boolean(o, "private_key_set", cfg.private_key[0] != '\0');
+    json_object_set_string(o, "public_key", local_pub);
+    json_object_set_string(o, "address", cfg.address);
+    json_object_set_number(o, "listen_port", cfg.listen_port);
+    json_object_set_number(o, "mtu", cfg.mtu);
+
+    json_object_set_string(p, "public_key", cfg.peer.public_key);
+    json_object_set_boolean(p, "preshared_key_set", cfg.peer.preshared_key[0] != '\0');
+    json_object_set_string(p, "endpoint", cfg.peer.endpoint);
+    json_object_set_number(p, "port", cfg.peer.port);
+    json_object_set_number(p, "persistent_keepalive", cfg.peer.persistent_keepalive);
+    for (size_t i = 0; i < cfg.peer.allowed_ip_count; i++) {
+        json_array_append_string(arr, cfg.peer.allowed_ips[i]);
+    }
+
+    json_object_set_value(p, "allowed_ips", allowed_v);
+    json_object_set_value(o, "peer", peer_v);
+    return respond(resp, status, 200, res);
+}
+
+static esp_err_t cr_wireguard_set(const char *body, char **resp, int *status)
+{
+    JSON_Value *in = json_parse_string(body);
+    if (!in || json_value_get_type(in) != JSONObject) {
+        json_value_free(in);
+        return respond_err(resp, status, 400, "Invalid JSON");
+    }
+    JSON_Object *j = json_value_get_object(in);
+
+    wireguard_config_t next;
+    wireguard_config_load(&next);
+
+    if (json_has(j, "enabled")) {
+        if (json_value_get_type(json_object_get_value(j, "enabled")) != JSONBoolean) {
+            json_value_free(in);
+            return respond_err(resp, status, 400, "enabled must be boolean");
+        }
+        next.enabled = json_object_get_boolean(j, "enabled") != 0;
+    }
+
+    if (json_has(j, "private_key")) {
+        JSON_Value *v = json_object_get_value(j, "private_key");
+        if (json_value_get_type(v) != JSONString) {
+            json_value_free(in);
+            return respond_err(resp, status, 400, "private_key must be string");
+        }
+        const char *pk = json_value_get_string(v);
+        if (pk && pk[0] != '\0') {
+            if (strlen(pk) >= sizeof(next.private_key)) {
+                json_value_free(in);
+                return respond_err(resp, status, 400, "invalid private_key length");
+            }
+            strncpy(next.private_key, pk, sizeof(next.private_key) - 1);
+            next.private_key[sizeof(next.private_key) - 1] = '\0';
+        }
+    }
+
+    if (json_has(j, "address")) {
+        JSON_Value *v = json_object_get_value(j, "address");
+        if (json_value_get_type(v) != JSONString) {
+            json_value_free(in);
+            return respond_err(resp, status, 400, "address must be string");
+        }
+        const char *addr = json_value_get_string(v);
+        if (strlen(addr) >= sizeof(next.address)) {
+            json_value_free(in);
+            return respond_err(resp, status, 400, "address too long");
+        }
+        strncpy(next.address, addr, sizeof(next.address) - 1);
+        next.address[sizeof(next.address) - 1] = '\0';
+    }
+
+    if (json_has(j, "listen_port")) {
+        int lp = 0;
+        if (!json_number_to_int_range(j, "listen_port", 0, 65535, &lp)) {
+            json_value_free(in);
+            return respond_err(resp, status, 400, "listen_port must be integer 0..65535");
+        }
+        next.listen_port = (uint16_t)lp;
+    }
+
+    if (json_has(j, "mtu")) {
+        int m = 0;
+        if (!json_number_to_int_range(j, "mtu", WIREGUARD_MIN_MTU, WIREGUARD_MAX_MTU, &m)) {
+            json_value_free(in);
+            return respond_err(resp, status, 400, "mtu must be integer 1280..1420");
+        }
+        next.mtu = (uint16_t)m;
+    }
+
+    if (json_has(j, "peer")) {
+        JSON_Value *pv = json_object_get_value(j, "peer");
+        if (json_value_get_type(pv) != JSONObject) {
+            json_value_free(in);
+            return respond_err(resp, status, 400, "peer must be object");
+        }
+        JSON_Object *p = json_value_get_object(pv);
+
+        if (json_has(p, "public_key")) {
+            JSON_Value *v = json_object_get_value(p, "public_key");
+            if (json_value_get_type(v) != JSONString) {
+                json_value_free(in);
+                return respond_err(resp, status, 400, "peer.public_key must be string");
+            }
+            const char *s_ = json_value_get_string(v);
+            if (strlen(s_) >= sizeof(next.peer.public_key)) {
+                json_value_free(in);
+                return respond_err(resp, status, 400, "invalid peer.public_key length");
+            }
+            strncpy(next.peer.public_key, s_, sizeof(next.peer.public_key) - 1);
+            next.peer.public_key[sizeof(next.peer.public_key) - 1] = '\0';
+        }
+
+        if (json_has(p, "clear_preshared_key")) {
+            JSON_Value *v = json_object_get_value(p, "clear_preshared_key");
+            if (json_value_get_type(v) != JSONBoolean) {
+                json_value_free(in);
+                return respond_err(resp, status, 400, "peer.clear_preshared_key must be boolean");
+            }
+            if (json_value_get_boolean(v)) {
+                next.peer.preshared_key[0] = '\0';
+            }
+        }
+
+        if (json_has(p, "preshared_key")) {
+            JSON_Value *v = json_object_get_value(p, "preshared_key");
+            JSON_Value_Type vt = json_value_get_type(v);
+            if (vt == JSONNull) {
+                next.peer.preshared_key[0] = '\0';
+            } else if (vt == JSONString) {
+                const char *psk = json_value_get_string(v);
+                if (psk && psk[0] != '\0') {
+                    if (strlen(psk) >= sizeof(next.peer.preshared_key)) {
+                        json_value_free(in);
+                        return respond_err(resp, status, 400, "invalid peer.preshared_key length");
+                    }
+                    strncpy(next.peer.preshared_key, psk, sizeof(next.peer.preshared_key) - 1);
+                    next.peer.preshared_key[sizeof(next.peer.preshared_key) - 1] = '\0';
+                }
+            } else {
+                json_value_free(in);
+                return respond_err(resp, status, 400, "peer.preshared_key must be string or null");
+            }
+        }
+
+        if (json_has(p, "endpoint")) {
+            JSON_Value *v = json_object_get_value(p, "endpoint");
+            if (json_value_get_type(v) != JSONString) {
+                json_value_free(in);
+                return respond_err(resp, status, 400, "peer.endpoint must be string");
+            }
+            const char *ep = json_value_get_string(v);
+            if (strlen(ep) >= sizeof(next.peer.endpoint)) {
+                json_value_free(in);
+                return respond_err(resp, status, 400, "peer.endpoint too long");
+            }
+            strncpy(next.peer.endpoint, ep, sizeof(next.peer.endpoint) - 1);
+            next.peer.endpoint[sizeof(next.peer.endpoint) - 1] = '\0';
+        }
+
+        if (json_has(p, "port")) {
+            int port = 0;
+            if (!json_number_to_int_range(p, "port", 1, 65535, &port)) {
+                json_value_free(in);
+                return respond_err(resp, status, 400, "peer.port must be integer 1..65535");
+            }
+            next.peer.port = (uint16_t)port;
+        }
+
+        if (json_has(p, "persistent_keepalive")) {
+            int ka = 0;
+            if (!json_number_to_int_range(p, "persistent_keepalive", 0, 65535, &ka) ||
+                (ka != 0 && ka < 5)) {
+                json_value_free(in);
+                return respond_err(resp, status, 400, "peer.persistent_keepalive must be 0 or 5..65535");
+            }
+            next.peer.persistent_keepalive = (uint16_t)ka;
+        }
+
+        if (json_has(p, "allowed_ips")) {
+            JSON_Value *av = json_object_get_value(p, "allowed_ips");
+            if (json_value_get_type(av) != JSONArray) {
+                json_value_free(in);
+                return respond_err(resp, status, 400, "peer.allowed_ips must be array");
+            }
+            JSON_Array *arr = json_value_get_array(av);
+            size_t cnt = json_array_get_count(arr);
+            if (cnt > WIREGUARD_MAX_ALLOWED_IPS) {
+                json_value_free(in);
+                return respond_err(resp, status, 400, "peer.allowed_ips max 8 entries");
+            }
+            next.peer.allowed_ip_count = 0;
+            for (size_t i = 0; i < cnt; i++) {
+                JSON_Value *item = json_array_get_value(arr, i);
+                if (!item || json_value_get_type(item) != JSONString) {
+                    json_value_free(in);
+                    return respond_err(resp, status, 400, "peer.allowed_ips items must be strings");
+                }
+                const char *cidr = json_value_get_string(item);
+                if (strlen(cidr) >= WIREGUARD_ADDR_BUF) {
+                    json_value_free(in);
+                    return respond_err(resp, status, 400, "CIDR entry too long");
+                }
+                strncpy(next.peer.allowed_ips[next.peer.allowed_ip_count], cidr, WIREGUARD_ADDR_BUF - 1);
+                next.peer.allowed_ips[next.peer.allowed_ip_count][WIREGUARD_ADDR_BUF - 1] = '\0';
+                next.peer.allowed_ip_count++;
+            }
+        }
+    }
+
+    json_value_free(in);
+
+    char err_msg[96] = {0};
+    if (!wireguard_config_validate(&next, err_msg, sizeof(err_msg))) {
+        return respond_err(resp, status, 400, err_msg[0] ? err_msg : "invalid wireguard config");
+    }
+
+    if (wireguard_config_save(&next) != ESP_OK) {
+        ESP_LOGE(TAG, "set wireguard: save failed");
+        return respond_err(resp, status, 500, "save failed");
+    }
+
+    esp_err_t apply_err = wireguard_vpn_apply_config();
+    if (apply_err != ESP_OK) {
+        ESP_LOGE(TAG, "set wireguard: apply failed: %s", esp_err_to_name(apply_err));
+        return respond_err(resp, status, 500, "apply failed");
+    }
+
+    char local_pub[WIREGUARD_KEY_B64_BUF] = {0};
+    if (next.private_key[0] != '\0') {
+        (void)esp_wireguard_derive_public_key(next.private_key, local_pub);
+    }
+
+    JSON_Value *r = json_value_init_object();
+    if (!r) return respond_err(resp, status, 500, "out of memory");
+    JSON_Object *ro = json_value_get_object(r);
+    json_object_set_boolean(ro, "applied", true);
+    json_object_set_string(ro, "public_key", local_pub);
+    return respond(resp, status, 200, r);
+}
+
+static esp_err_t cr_wireguard_status_get(char **resp, int *status)
+{
+    wireguard_status_t st;
+    wireguard_vpn_get_status(&st);
+    JSON_Value *res = json_value_init_object();
+    if (!res) return respond_err(resp, status, 500, "out of memory");
+    JSON_Object *o = json_value_get_object(res);
+
+    if (!status_json_set_boolean(o, "enabled", st.enabled)) goto json_failure;
+    if (!status_json_set_string(o, "state", wireguard_vpn_state_str(st.state))) goto json_failure;
+    if (!status_json_set_boolean(o, "peer_up", st.peer_up)) goto json_failure;
+    if (!status_json_set_boolean(o, "time_synced", st.time_synced)) goto json_failure;
+    if (!status_json_set_string(o, "interface_ip", st.interface_ip)) goto json_failure;
+    if (!status_json_set_string(o, "public_key", st.public_key)) goto json_failure;
+    if (!status_json_set_string(o, "endpoint", st.endpoint)) goto json_failure;
+    if (!status_json_set_string(o, "endpoint_ip", st.endpoint_ip)) goto json_failure;
+    if (!status_json_set_string(o, "uplink", st.uplink)) goto json_failure;
+    if (!status_json_set_string(o, "routing_mode", st.routing_mode)) goto json_failure;
+    if (!status_json_set_number(o, "last_handshake_epoch", (double)st.last_handshake_epoch)) goto json_failure;
+    if (!status_json_set_number(o, "last_handshake_age_s", (double)st.last_handshake_age_s)) goto json_failure;
+    if (!status_json_set_number(o, "uptime_s", (double)st.uptime_s)) goto json_failure;
+    if (!status_json_set_number(o, "tx_bytes", (double)st.tx_bytes)) goto json_failure;
+    if (!status_json_set_number(o, "rx_bytes", (double)st.rx_bytes)) goto json_failure;
+    if (!status_json_set_number(o, "tx_packets", (double)st.tx_packets)) goto json_failure;
+    if (!status_json_set_number(o, "rx_packets", (double)st.rx_packets)) goto json_failure;
+    if (!status_json_set_number(o, "handshake_count", (double)st.handshake_count)) goto json_failure;
+    if (!status_json_set_string(o, "last_error", st.last_error)) goto json_failure;
+
+    return respond(resp, status, 200, res);
+
+json_failure:
+    json_value_free(res);
+    return respond_err(resp, status, 500, "out of memory");
+}
+
 /* ---- 分发器（域 case 由 Task 2–6 插入）---- */
 
 esp_err_t config_rpc_get(const char *domain, char **resp, int *status)
@@ -1725,9 +2040,11 @@ esp_err_t config_rpc_get(const char *domain, char **resp, int *status)
     if (strcmp(domain, "cellular") == 0) return cr_cellular_get(resp, status);
     if (strcmp(domain, "mqtt_bridge") == 0) return cr_mqtt_bridge_get(resp, status);
     if (strcmp(domain, "station") == 0) return cr_station_get(resp, status);
+    if (strcmp(domain, "wireguard") == 0) return cr_wireguard_get(resp, status);
     if (strcmp(domain, "status") == 0) return cr_status_get(resp, status);
     if (strcmp(domain, "cellular_status") == 0) return cr_cellular_status_get(resp, status);
     if (strcmp(domain, "mqtt_bridge_status") == 0) return cr_mqtt_bridge_status_get(resp, status);
+    if (strcmp(domain, "wireguard_status") == 0) return cr_wireguard_status_get(resp, status);
     /* CONFIG_RPC_GET_CASES */
     return respond_err(resp, status, 404, "unknown domain");
 }
@@ -1751,6 +2068,7 @@ esp_err_t config_rpc_set(const char *domain, const char *body_json, char **resp,
     if (strcmp(domain, "cellular") == 0) return cr_cellular_set(body_json, resp, status);
     if (strcmp(domain, "mqtt_bridge") == 0) return cr_mqtt_bridge_set(body_json, resp, status);
     if (strcmp(domain, "station") == 0) return cr_station_set(body_json, resp, status);
+    if (strcmp(domain, "wireguard") == 0) return cr_wireguard_set(body_json, resp, status);
     /* CONFIG_RPC_SET_CASES */
     return respond_err(resp, status, 404, "unknown domain");
 }

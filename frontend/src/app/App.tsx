@@ -19,6 +19,7 @@ import { RadioPage } from '../features/radio/RadioPage';
 import { RemotePage } from '../features/remote/RemotePage';
 import { UsersPage } from '../features/users/UsersPage';
 import { WifiPage } from '../features/wifi/WifiPage';
+import { WireGuardPage } from '../features/wireguard/WireGuardPage';
 import { I18nProvider, useI18n } from '../i18n/I18nProvider';
 import { AppShell } from './AppShell';
 import { AuthProvider, useAuth } from './AuthProvider';
@@ -33,6 +34,7 @@ const PAGES: Record<RouteKey, ComponentType> = {
   ethernet: EthernetPage,
   wifi: WifiPage,
   cellular: CellularPage,
+  wireguard: WireGuardPage,
   ntp: NtpPage,
   logs: LogsPage,
   firmware: FirmwarePage,

@@ -434,6 +434,14 @@
   .firmware-selection .wc-btn { grid-column: auto; width: 100%; }
 }
 
+.wireguard-inline-action { display: flex; gap: 8px; align-items: center; }
+.wireguard-inline-action .wc-input { flex: 1 1 auto; min-width: 0; }
+.wireguard-presets { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
+.wireguard-clear-psk { margin-top: 6px; }
+.wireguard-import-box { margin-top: 12px; padding: 12px; border: 1px dashed var(--line); border-radius: var(--radius); background: var(--surface-alt, transparent); }
+.wireguard-conf-textarea { min-height: 132px; resize: vertical; }
+.wireguard-import-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 8px; }
+
 @media (prefers-reduced-motion: reduce) {
   .login-brand-link { transition: none; }
   .login-brand-link:hover { transform: none; }

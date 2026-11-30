@@ -6,10 +6,11 @@ export interface ApiFixtureState { calls: ApiCall[]; firmwareUploadOk: boolean; 
 
 export const API_ROUTE_CONTRACT = [
   ['POST', '/api/login'], ['POST', '/api/logout'], ['GET', '/api/auth/state'], ['PUT', '/api/password'],
-  ['GET', '/api/status'], ['GET', '/api/ethernet'], ['PUT', '/api/ethernet'], ['POST', '/api/ethernet/power'],
+  ['GET', '/api/status'], ['GET', '/api/device/info'], ['GET', '/api/ethernet'], ['PUT', '/api/ethernet'], ['POST', '/api/ethernet/power'],
   ['GET', '/api/ntp'], ['PUT', '/api/ntp'],
   ['GET', '/api/wifi'], ['PUT', '/api/wifi'], ['GET', '/api/wifi/scan'], ['GET', '/api/lora'], ['PUT', '/api/lora'],
   ['GET', '/api/station'], ['PUT', '/api/station'], ['GET', '/api/cellular'], ['PUT', '/api/cellular'], ['GET', '/api/cellular/status'],
+  ['GET', '/api/wireguard'], ['PUT', '/api/wireguard'], ['GET', '/api/wireguard/status'], ['POST', '/api/wireguard/keygen'],
   ['GET', '/api/mqtt_bridge'], ['PUT', '/api/mqtt_bridge'], ['GET', '/api/mqtt_bridge/status'],
   ['POST', '/api/mqtt_bridge/cert?kind=ca'], ['DELETE', '/api/mqtt_bridge/cert?kind=ca'],
   ['GET', '/api/remote_config'], ['PUT', '/api/remote_config'], ['GET', '/api/remote_config/status'],
@@ -57,6 +58,10 @@ export async function installApiFixture(page: Page, options: ApiFixtureOptions =
     ntp: { servers: ['ntp.aliyun.com', 'cn.pool.ntp.org', 'pool.ntp.org'], timezone: 'CST-8' },
     wifi: { enabled: true, ssid: 'GD6-5A53012A00000288', channel: 1, max_connections: 4, password_set: true, sta: { enabled: false, ssid: '', password_set: false } },
     cellular: { enabled: true, apn: 'cmnet', username: '', password_set: false, pin_set: false, priority: 'backup' },
+    wireguard: {
+      enabled: false, private_key_set: false, public_key: '', address: '', listen_port: 0, mtu: 1420,
+      peer: { public_key: '', preshared_key_set: false, endpoint: '', port: 51820, allowed_ips: ['10.8.0.0/24'], persistent_keepalive: 25 },
+    },
     bridge: { enabled: true, broker_uri: 'mqtt://thinklink.manthink.cn:1883', client_id: '', username: 'mzwl', password_set: true, qos_up: 0, qos_dn: 0, keepalive: 60, clean_session: true, tls: { use_bundle: true, client_auth: false, ca_present: false, cert_present: false, key_present: false }, local_port_up: 1700, local_port_dn: 1701 },
     station: { effective_mode: 'direct', tc: { uri: '', trust_set: false, crt_set: false, key_set: false, auth: 'none' }, cups: { uri: '', trust_set: false, crt_set: false, key_set: false, auth: 'none' } },
     remote: { enabled: false, broker_uri: '', client_id: '', username: '', password_set: false, qos: 1, keepalive: 60, clean_session: true, topic_req: '', topic_resp: '', tls: { use_bundle: true, client_auth: false, ca_present: false, cert_present: false, key_present: false } },
@@ -83,6 +88,18 @@ export async function installApiFixture(page: Page, options: ApiFixtureOptions =
       wifi_ap: { started: true, ip: '192.168.4.1', ssid: 'GD6-5A53012A00000288', channel: 1, connected_stations: 1, sta_connected: false, sta_ssid: '', sta_ip: '', sta_rssi: 0 },
       lora: { driver: db.lora.uplink_driver, running: true, connected: true, server_address: db.lora.server_address, serv_port_up: db.lora.serv_port_up, serv_port_down: db.lora.serv_port_down, gateway_id: db.lora.gateway_id, region: db.lora.region },
       spiffs: { total_bytes: 2424832, used_bytes: 431104 },
+    });
+    if (key === 'GET /api/device/info') return json({
+      model: 'GDI618',
+      gateway_id: db.lora.gateway_id,
+      mac: '5a:53:01:2a:02:88',
+      firmware: '1.4.2',
+      build_date: '2026-07-02',
+      chip_model: 'ESP32-S3',
+      region: db.lora.region,
+      driver: db.lora.uplink_driver,
+      uptime_seconds: 8460,
+      sdk_version: 'v5.5',
     });
     if (key === 'GET /api/ethernet') return json(clone(db.ethernet));
     if (key === 'PUT /api/ethernet') {
@@ -115,6 +132,50 @@ export async function installApiFixture(page: Page, options: ApiFixtureOptions =
     if (key === 'GET /api/cellular') return json(clone(db.cellular));
     if (key === 'PUT /api/cellular') { applyCellularUpdate(db.cellular, body); return json({ applied: true }); }
     if (key === 'GET /api/cellular/status') return json({ modem_present: true, sim_state: 'ready', reg_state: 'home', rssi_dbm: -71, csq_raw: 21, signal_bars: 4, ber: 0, operator: 'CHINA MOBILE', access_tech: 'LTE', imei: '867435051234567', iccid: '89860622180012345678', apn_active: 'cmnet', ppp_connected: true, ip: '10.132.44.19', netmask: '255.255.255.255', gateway: '10.64.64.64' });
+    if (key === 'GET /api/wireguard') return json(clone(db.wireguard));
+    if (key === 'PUT /api/wireguard') {
+      if (body && typeof body.enabled === 'boolean') db.wireguard.enabled = body.enabled;
+      if (body && typeof body.address === 'string') db.wireguard.address = body.address;
+      if (body && typeof body.private_key === 'string' && body.private_key) {
+        db.wireguard.private_key_set = true;
+        db.wireguard.public_key = 'uP3x2X4Y5Z6a7b8c9d0e1f2g3h4i5j6k7l8m9n0o1pA=';
+      }
+      const peer = body?.peer as Record<string, unknown> | undefined;
+      if (peer) {
+        if (typeof peer.public_key === 'string') db.wireguard.peer.public_key = peer.public_key;
+        if (typeof peer.endpoint === 'string') db.wireguard.peer.endpoint = peer.endpoint;
+        if (typeof peer.port === 'number') db.wireguard.peer.port = peer.port;
+        if (Array.isArray(peer.allowed_ips)) db.wireguard.peer.allowed_ips = peer.allowed_ips as string[];
+        if (typeof peer.preshared_key === 'string' && peer.preshared_key) db.wireguard.peer.preshared_key_set = true;
+        if (peer.clear_preshared_key === true) db.wireguard.peer.preshared_key_set = false;
+      }
+      return json({ applied: true, public_key: db.wireguard.public_key });
+    }
+    if (key === 'GET /api/wireguard/status') return json({
+      enabled: db.wireguard.enabled,
+      state: db.wireguard.enabled ? 'connected' : 'disabled',
+      peer_up: db.wireguard.enabled,
+      time_synced: true,
+      interface_ip: db.wireguard.address,
+      public_key: db.wireguard.public_key,
+      endpoint: db.wireguard.peer.endpoint ? `${db.wireguard.peer.endpoint}:${db.wireguard.peer.port}` : '',
+      endpoint_ip: db.wireguard.enabled ? '203.0.113.10' : '',
+      uplink: 'eth',
+      routing_mode: db.wireguard.peer.allowed_ips.includes('0.0.0.0/0') ? 'full' : 'split',
+      last_handshake_epoch: db.wireguard.enabled ? 1764204900 : 0,
+      last_handshake_age_s: db.wireguard.enabled ? 12 : -1,
+      uptime_s: db.wireguard.enabled ? 420 : 0,
+      tx_bytes: db.wireguard.enabled ? 12480 : 0,
+      rx_bytes: db.wireguard.enabled ? 9216 : 0,
+      tx_packets: db.wireguard.enabled ? 42 : 0,
+      rx_packets: db.wireguard.enabled ? 38 : 0,
+      handshake_count: db.wireguard.enabled ? 2 : 0,
+      last_error: '',
+    });
+    if (key === 'POST /api/wireguard/keygen') return json({
+      private_key: 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=',
+      public_key: 'uP3x2X4Y5Z6a7b8c9d0e1f2g3h4i5j6k7l8m9n0o1pA=',
+    });
     if (key === 'GET /api/mqtt_bridge') return json(clone(db.bridge));
     if (key === 'PUT /api/mqtt_bridge') return json({ applied: true, pkt_fwd_restart: true });
     if (key === 'GET /api/mqtt_bridge/status') return json({ enabled: true, broker_connected: true, broker_uri: db.bridge.broker_uri, last_disconnect_reason: '', uptime_s: 3841, rx_uplink_count: 1204, tx_publish_count: 1204, publish_error_count: 0, rx_subscribe_count: 37, tx_pullresp_count: 37, last_uplink_ms: 8452000, last_downlink_ms: 8390000 });

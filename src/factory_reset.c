@@ -45,6 +45,8 @@ extern const uint8_t remote_cfg_def_start[]  asm("_binary_remote_config_json_sta
 extern const uint8_t remote_cfg_def_end[]    asm("_binary_remote_config_json_end");
 extern const uint8_t ntp_config_start[]      asm("_binary_ntp_config_json_start");
 extern const uint8_t ntp_config_end[]        asm("_binary_ntp_config_json_end");
+extern const uint8_t wireguard_cfg_start[]   asm("_binary_wireguard_config_json_start");
+extern const uint8_t wireguard_cfg_end[]     asm("_binary_wireguard_config_json_end");
 
 typedef struct {
     const char    *path;
@@ -62,6 +64,7 @@ static const embedded_cfg_t k_cfgs[] = {
     { "/spiffs/mqtt_bridge_config.json", mqtt_bridge_start,     mqtt_bridge_end     },
     { "/spiffs/remote_config.json",      remote_cfg_def_start,  remote_cfg_def_end  },
     { "/spiffs/ntp_config.json",         ntp_config_start,      ntp_config_end      },
+    { "/spiffs/wireguard_config.json",   wireguard_cfg_start,   wireguard_cfg_end   },
 };
 
 static TaskHandle_t s_worker;

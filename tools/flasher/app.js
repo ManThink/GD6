@@ -12,6 +12,11 @@ import {
   reconcileFullImageSelection,
 } from './full-image-selection.mjs';
 
+const desktop = typeof window !== 'undefined' && window.flasherDesktop?.isDesktop
+  ? window.flasherDesktop
+  : null;
+const isDesktop = !!desktop;
+
 // ---------- i18n ----------
 const I18N = {
   zh: {
@@ -41,6 +46,14 @@ const I18N = {
     msg_gw_auth:'发送 auth…', msg_gw_set:'发送 set gw…', msg_gw_ok:'✓ GatewayID 已写入，设备将自动重启',
     msg_gw_fail:'写入 GatewayID 失败', msg_gw_timeout:'等待设备响应超时',
     msg_watchdog_unsupported:'GD6 外部看门狗喂狗不支持当前芯片，已跳过', msg_watchdog_init_fail:'GD6 外部看门狗初始化失败', msg_power_cycle_required:'请断电重启设备后再试',
+    // desktop
+    f_port:'串口设备', b_connect_desktop:'连接设备', b_rescan:'重新扫描', b_pick_dir:'选择固件目录…', b_browse_bin:'浏览 .bin…',
+    p_scanning:'正在扫描串口…', p_empty:'未检测到可用串口', p_none_desktop:'尚未连接设备',
+    dir_none:'尚未选择固件目录（可直接浏览或拖拽 .bin 文件）', dir_scanning:'正在扫描本地固件目录…',
+    full_drop_hint:'支持直接选择本地 8MiB .bin 或拖拽到此处',
+    foot_desktop:'基于 Espressif esptool-js · 纯本地离线桌面端，直接读写本机固件与串口',
+    msg_no_port:'请先在下拉列表中选择一个可用串口', msg_port_missing:'所选串口已不存在或被占用，请刷新串口列表后重试',
+    msg_port_unplugged:'当前已连接的串口设备已拔出', msg_drop_unsupported:'不支持该文件类型，请选择 .bin / .img / .app 镜像',
   },
   en: {
     app_name:'ESP Serial Flasher', nav_admin:'Console', st_idle:'Disconnected', st_conn:'Connected', st_busy:'Working…', st_err:'Error',
@@ -68,6 +81,14 @@ const I18N = {
     msg_gw_auth:'Sending auth…', msg_gw_set:'Sending set gw…', msg_gw_ok:'✓ GatewayID written; device will reboot',
     msg_gw_fail:'Failed to write GatewayID', msg_gw_timeout:'Timed out waiting for device response',
     msg_watchdog_unsupported:'GD6 external watchdog feed is unsupported on this chip; skipped', msg_watchdog_init_fail:'Failed to initialize GD6 external watchdog feed', msg_power_cycle_required:'Power-cycle the device before trying again',
+    // desktop
+    f_port:'Serial port', b_connect_desktop:'Connect', b_rescan:'Rescan', b_pick_dir:'Choose folder…', b_browse_bin:'Browse .bin…',
+    p_scanning:'Scanning COM ports…', p_empty:'No serial ports detected', p_none_desktop:'Not connected',
+    dir_none:'No firmware folder selected (browse or drag .bin files directly)', dir_scanning:'Scanning local firmware folder…',
+    full_drop_hint:'Select a local 8MiB .bin file or drag and drop it here',
+    foot_desktop:'Powered by Espressif esptool-js · Offline desktop flasher using local files & COM ports',
+    msg_no_port:'Select an available COM port first', msg_port_missing:'Selected COM port is no longer available; refresh ports and retry',
+    msg_port_unplugged:'Connected serial device was unplugged', msg_drop_unsupported:'Unsupported file type; choose a .bin / .img / .app image',
   }
 };
 let lang = localStorage.getItem('esp_lang') || 'zh';
@@ -109,6 +130,12 @@ let activeOperation=null;
 let activeTransport=null;
 let activeFlashLoader=null;
 let monitoring=false, monReader=null, monWriter=null, monClosing=false;
+let desktopPorts=[];
+let selectedDesktopPort=null;
+let desktopFirmwareDir='';
+let desktopDirCounts={};
+let scannedFiles=[];
+const directFiles=new Map(); // name -> { name, size, type, filePath, direct:true }
 
 // ---------- operation coordination ----------
 function createOperationContext(){
@@ -254,7 +281,20 @@ function renderRows(){
     const sel=el('select'); sel.dataset.fileSelect=r.id;
     sel.addEventListener('change',()=>onSelectFile(r.id, sel.value, row));
     sw.appendChild(sel);
-    filecell.appendChild(sw);
+    if(isDesktop){
+      const wrap=el('div','filecell-desktop');
+      const browse=el('button','btn row-browse');
+      browse.type='button';
+      browse.title=t('b_browse_bin');
+      browse.disabled=busy;
+      browse.innerHTML='<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 7v10a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2V9a2 2 0 0 0-2-2h-7L9.6 4.6A2 2 0 0 0 8.2 4H5a2 2 0 0 0-2 2Z"/></svg>';
+      browse.addEventListener('click',()=>pickDesktopRowFile(r.id, row));
+      wrap.appendChild(sw); wrap.appendChild(browse);
+      filecell.appendChild(wrap);
+      bindDesktopDropZone(row, file=>dropDesktopRowFile(r.id, row, file));
+    }else{
+      filecell.appendChild(sw);
+    }
 
     const size=el('div','fsize empty'); size.textContent='—';
     const bar=el('div','rowbar','<i></i>');
@@ -275,16 +315,17 @@ function populateSelects(){
     const ph=el('option'); ph.value='';
     ph.textContent = listLoading ? t('sel_loading') : (filesCache.length ? t('sel_ph') : t('sel_err'));
     sel.appendChild(ph);
-    filesCache.filter(f=>{
+    const matching=filesCache.filter(f=>{
       if(!f.type) return true;      // 未标注类型的后端：宽松放行
       return f.type === r.type;     // 每行仅列出与其分区类型一致的镜像
-    }).forEach(f=>{
+    });
+    matching.forEach(f=>{
       const o=el('option'); o.value=f.name;
       o.textContent=f.name + (f.size? '  ('+fmtBytes(f.size)+')' : '');
       if(f.name===st.selected) o.selected=true;
       sel.appendChild(o);
     });
-    sel.disabled = !filesCache.length;
+    sel.disabled = isDesktop ? !matching.length : !filesCache.length;
   });
   populateFullImages();
 }
@@ -314,7 +355,7 @@ async function onSelectFullImage(name){
     try{
       const data=await fetchFile(name);
       if(commitFullImageSelection(fullState,request,name,data)){
-        logLine('Fetched '+name+' ('+fmtBytes(data.length)+') from backend','ok');
+        logLine((isDesktop?'Loaded ':'Fetched ')+name+' ('+fmtBytes(data.length)+')'+(isDesktop?'':' from backend'),'ok');
       }
     }catch(err){
       if(isCurrentFullImageSelection(fullState,request,name)) throw err;
@@ -332,11 +373,11 @@ async function onSelectFile(id, name, row){
     st.file={ name, size:data.length, data };
     setRowSize(row,st);
     if(!st.on){ st.on=true; row.classList.remove('off'); const cb=row.querySelector('.chk input'); if(cb) cb.checked=true; }
-    logLine('Fetched '+name+' ('+fmtBytes(data.length)+') from backend','ok');
+    logLine((isDesktop?'Loaded ':'Fetched ')+name+' ('+fmtBytes(data.length)+')'+(isDesktop?'':' from backend'),'ok');
   }catch(err){
     st.file=null; st.selected='';
     setRowSize(row,st);
-    logLine('Fetch '+name+' failed: '+(err.message||err),'err');
+    logLine((isDesktop?'Read ':'Fetch ')+name+' failed: '+(err.message||err),'err');
   }
   updateFlashBtn();
 }
@@ -346,17 +387,238 @@ function setRowSize(row, st){
   else { s.textContent='—'; s.classList.add('empty'); }
 }
 let filesCache=[], listLoading=false, listError=false;
+function mergeDesktopFiles(){
+  const out=[...scannedFiles];
+  const seenPaths=new Set(scannedFiles.map(f=>`${f.type}|${String(f.filePath||'').toLowerCase()}`));
+  for(const rec of directFiles.values()){
+    const key=`${rec.type}|${String(rec.filePath||'').toLowerCase()}`;
+    if(!seenPaths.has(key)){
+      seenPaths.add(key);
+      out.push(rec);
+    }
+  }
+  return out;
+}
+function registerDirectFile(rawRec, forcedType){
+  const type=forcedType || rawRec.type || 'app';
+  const existingScanned=scannedFiles.find(
+    f=>f.type===type && f.filePath && f.filePath.toLowerCase()===String(rawRec.filePath||'').toLowerCase()
+  );
+  if(existingScanned) return existingScanned;
+  for(const prev of directFiles.values()){
+    if(prev.type===type && prev.filePath && prev.filePath.toLowerCase()===String(rawRec.filePath||'').toLowerCase()){
+      prev.size=rawRec.size;
+      return prev;
+    }
+  }
+  let name=rawRec.name;
+  const usedNames=new Set([
+    ...scannedFiles.map(f=>f.name),
+    ...Array.from(directFiles.keys()),
+  ]);
+  if(usedNames.has(name)){
+    let idx=2;
+    while(usedNames.has(`${rawRec.name} (${idx})`)) idx+=1;
+    name=`${rawRec.name} (${idx})`;
+  }
+  const entry={
+    name,
+    size:rawRec.size,
+    type,
+    filePath:rawRec.filePath,
+    direct:true,
+  };
+  directFiles.set(name, entry);
+  return entry;
+}
+function renderLocalDirBar(){
+  if(!isDesktop) return;
+  const pathEl=$('#local-dir-path');
+  const statsEl=$('#local-dir-stats');
+  if(!pathEl || !statsEl) return;
+  if(!desktopFirmwareDir){
+    pathEl.textContent=t('dir_none');
+    pathEl.title='';
+    pathEl.classList.add('empty');
+    statsEl.textContent='';
+    return;
+  }
+  pathEl.textContent=desktopFirmwareDir;
+  pathEl.title=desktopFirmwareDir;
+  pathEl.classList.remove('empty');
+  if(listLoading){
+    statsEl.textContent=t('dir_scanning');
+    return;
+  }
+  const labels=lang==='zh'
+    ? { full:'完整', app:'固件', fs:'文件系统', bootloader:'引导', partition:'分区表', otadata:'OTA' }
+    : { full:'full', app:'app', fs:'fs', bootloader:'boot', partition:'part', otadata:'ota' };
+  const parts=Object.entries(labels)
+    .map(([k, lbl])=>desktopDirCounts[k]?`${lbl}:${desktopDirCounts[k]}`:'')
+    .filter(Boolean);
+  const total=scannedFiles.length;
+  statsEl.textContent=total
+    ? (lang==='zh'?`共 ${total} 个镜像`:`${total} image(s)`) + (parts.length?` · ${parts.join(' / ')}`:'')
+    : (lang==='zh'?'目录内未发现 .bin 镜像':'No .bin images found in folder');
+}
+function bindDesktopDropZone(zone, onFile){
+  if(!isDesktop || !zone) return;
+  ['dragenter','dragover'].forEach(ev=>zone.addEventListener(ev, e=>{
+    e.preventDefault(); e.stopPropagation();
+    zone.classList.add('dragover');
+  }));
+  ['dragleave','dragend'].forEach(ev=>zone.addEventListener(ev, e=>{
+    e.preventDefault(); e.stopPropagation();
+    if(!zone.contains(e.relatedTarget)) zone.classList.remove('dragover');
+  }));
+  zone.addEventListener('drop', async e=>{
+    e.preventDefault(); e.stopPropagation();
+    zone.classList.remove('dragover');
+    const file=e.dataTransfer?.files?.[0];
+    if(!file) return;
+    await onFile(file);
+  });
+}
+async function pickDesktopDir(){
+  if(!isDesktop || busy) return;
+  try{
+    const scan=await desktop.pickFirmwareDir();
+    if(!scan) return;
+    desktopFirmwareDir=scan.dir||'';
+    scannedFiles=scan.files||[];
+    desktopDirCounts=scan.counts||{};
+    filesCache=mergeDesktopFiles();
+    renderLocalDirBar();
+    populateSelects();
+    logLine(`✓ ${desktopFirmwareDir} (${scannedFiles.length} image(s))`, 'ok');
+  }catch(err){
+    logLine('Scan folder failed: '+(err.message||err),'err');
+  }
+}
+async function applyDesktopFullRecord(rawRec){
+  if(!rawRec) return;
+  if(rawRec.size !== FULL_IMAGE_SIZE){
+    logLine(`${t('full_exact')} (${rawRec.name}: ${fmtBytes(rawRec.size)})`, 'err');
+    return;
+  }
+  const entry=registerDirectFile(rawRec, 'full');
+  filesCache=mergeDesktopFiles();
+  populateFullImages();
+  const sel=$('#full-image-select');
+  if(sel) sel.value=entry.name;
+  await onSelectFullImage(entry.name);
+}
+async function pickDesktopFullFile(){
+  if(!isDesktop || busy) return;
+  try{
+    const rawRec=await desktop.pickFirmwareFile({
+      forcedType:'full',
+      title: lang==='zh' ? '选择 8MiB 完整镜像 (.bin)' : 'Select 8MiB Full Image (.bin)',
+    });
+    await applyDesktopFullRecord(rawRec);
+  }catch(err){
+    logLine('Open file failed: '+(err.message||err),'err');
+  }
+}
+async function dropDesktopFullFile(file){
+  if(!isDesktop || busy) return;
+  try{
+    const rawRec=await desktop.registerDroppedFile(file, { forcedType:'full' });
+    await applyDesktopFullRecord(rawRec);
+  }catch(err){
+    logLine(t('msg_drop_unsupported')+' ('+(err.message||err)+')','err');
+  }
+}
+async function applyDesktopRowRecord(rowId, row, rawRec){
+  if(!rawRec) return;
+  const rowDef=ROWS.find(r=>r.id===rowId);
+  const entry=registerDirectFile(rawRec, rowDef?.type || 'app');
+  filesCache=mergeDesktopFiles();
+  populateSelects();
+  const sel=row.querySelector('select[data-file-select="'+rowId+'"]');
+  if(sel) sel.value=entry.name;
+  await onSelectFile(rowId, entry.name, row);
+}
+async function pickDesktopRowFile(rowId, row){
+  if(!isDesktop || busy) return;
+  const rowDef=ROWS.find(r=>r.id===rowId);
+  try{
+    const rawRec=await desktop.pickFirmwareFile({
+      forcedType: rowDef?.type || 'app',
+      title: (lang==='zh'?`选择 ${rowDef?.zh||rowId} 镜像`:`Select ${rowDef?.en||rowId} image`),
+    });
+    await applyDesktopRowRecord(rowId, row, rawRec);
+  }catch(err){
+    logLine('Open file failed: '+(err.message||err),'err');
+  }
+}
+async function dropDesktopRowFile(rowId, row, file){
+  if(!isDesktop || busy) return;
+  const rowDef=ROWS.find(r=>r.id===rowId);
+  try{
+    const rawRec=await desktop.registerDroppedFile(file, { forcedType: rowDef?.type || 'app' });
+    await applyDesktopRowRecord(rowId, row, rawRec);
+  }catch(err){
+    logLine(t('msg_drop_unsupported')+' ('+(err.message||err)+')','err');
+  }
+}
 async function fetchFileList(){
+  if(isDesktop){
+    if(desktopFirmwareDir){
+      const scan=await desktop.scanFirmwareDir(desktopFirmwareDir);
+      desktopFirmwareDir=scan.dir || desktopFirmwareDir;
+      scannedFiles=scan.files || [];
+      desktopDirCounts=scan.counts || {};
+    }else{
+      scannedFiles=[];
+      desktopDirCounts={};
+    }
+    if(directFiles.size){
+      const paths=[...directFiles.values()].map(f=>f.filePath).filter(Boolean);
+      const existsMap=await desktop.checkFilesExist(paths);
+      for(const [k, rec] of directFiles.entries()){
+        if(rec.filePath && existsMap[rec.filePath]===false) directFiles.delete(k);
+      }
+    }
+    return mergeDesktopFiles();
+  }
   const imgs=await listImages();
   return imgs.map(i=>({ name:i.name, size:i.size, type:i.type }));
 }
 async function fetchFile(name){
+  if(isDesktop){
+    const rec=filesCache.find(f=>f.name===name) || directFiles.get(name);
+    if(!rec || !rec.filePath) throw new Error('local firmware file not found');
+    const data=await desktop.readFirmwareFile(rec.filePath);
+    return new Uint8Array(data);
+  }
   const rec=await getImage(name);
   if(!rec || !rec.data) throw new Error('image not found on server');
   return new Uint8Array(rec.data);
 }
 async function refreshFileList(silent){
   listLoading=true; listError=false; populateSelects();
+  if(isDesktop){
+    renderLocalDirBar();
+    try{
+      const prev=filesCache.length;
+      filesCache=await fetchFileList();
+      if(!silent || filesCache.length!==prev){
+        if(desktopFirmwareDir){
+          logLine(`✓ ${desktopFirmwareDir} (${scannedFiles.length} image(s))`,'ok');
+        }else if(!silent){
+          logLine(t('dir_none'),'dim');
+        }
+      }
+    }catch(err){
+      scannedFiles=[]; desktopDirCounts={};
+      filesCache=mergeDesktopFiles(); listError=true;
+      logLine('Scan folder failed: '+(err.message||err),'err');
+    }finally{
+      listLoading=false; renderLocalDirBar(); populateSelects();
+    }
+    return;
+  }
   const base=apiBase()||'';
   if(!silent) logLine('Loading image list — GET '+base+'/api/firmware','cmd');
   try{
@@ -389,7 +651,17 @@ function applyLang(){
   $('#mon-send').placeholder=t('mon_send_ph');
   setStatus(statusEl.dataset.state||'idle');
   // update connect btn label
-  $('#btn-connect').querySelector('span').textContent = portRef ? t('b_disconnect') : t('b_connect');
+  const connectLbl = isDesktop ? t('b_connect_desktop') : t('b_connect');
+  $('#btn-connect').querySelector('span').textContent = portRef ? t('b_disconnect') : connectLbl;
+  if(isDesktop){
+    const rf=$('#btn-refresh')?.querySelector('span');
+    if(rf) rf.textContent=t('b_rescan');
+    const ft=$('#foot-text');
+    if(ft) ft.textContent=t('foot_desktop');
+    if(!portRef) setPortLine(t('p_none_desktop'), false);
+    renderLocalDirBar();
+    renderDesktopPorts(desktopPorts);
+  }
   $('#btn-mon').querySelector('span').textContent = monitoring ? t('b_mon_stop') : t('b_mon_start');
   if(!chipReady){ const c=$('#i-chip'); if(c.classList.contains('empty')) c.textContent=t('dash_connect'); }
   renderRows();
@@ -410,22 +682,98 @@ async function ensureLib(){
   }
 }
 
+// ---------- desktop COM ports ----------
+function syncDesktopPortSelectDisabled(){
+  if(!isDesktop) return;
+  const sel=$('#port-select');
+  if(sel) sel.disabled = busy || !!portRef || !desktopPorts.length;
+  const btn=$('#btn-connect');
+  if(btn) btn.disabled = busy || (!portRef && !desktopPorts.length);
+}
+function renderDesktopPorts(ports, { preferredPort = '' } = {}){
+  if(!isDesktop) return;
+  desktopPorts = Array.isArray(ports) ? ports : [];
+  const sel=$('#port-select');
+  if(!sel) return;
+  const prev = selectedDesktopPort?.portName || sel.value || preferredPort || '';
+  sel.innerHTML='';
+  if(!desktopPorts.length){
+    const ph=el('option'); ph.value=''; ph.textContent=t('p_empty');
+    sel.appendChild(ph);
+    syncDesktopPortSelectDisabled();
+    return;
+  }
+  desktopPorts.forEach(p=>{
+    const o=el('option');
+    o.value=p.portName;
+    o.textContent=p.label || p.portName;
+    sel.appendChild(o);
+  });
+  const keep = desktopPorts.find(p=>p.portName===prev);
+  if(keep){
+    sel.value=keep.portName;
+  }else{
+    const esp = desktopPorts.find(p=>p.usbVendorId===0x303A) || desktopPorts[0];
+    sel.value=esp.portName;
+  }
+  syncDesktopPortSelectDisabled();
+}
+async function refreshDesktopPorts(silent, { preferredPort = '' } = {}){
+  if(!isDesktop) return;
+  try{
+    const ports = await desktop.listSerialPorts();
+    renderDesktopPorts(ports, { preferredPort });
+    if(!silent){
+      if(ports.length) logLine(`✓ ${ports.length} COM port(s): ${ports.map(p=>p.portName).join(', ')}`,'dim');
+      else logLine(t('p_empty'),'dim');
+    }
+  }catch(err){
+    renderDesktopPorts([]);
+    logLine('List COM ports failed: '+(err.message||err),'err');
+  }
+}
+
 // ---------- connect / identify ----------
 async function doConnect(){
   if(portRef){ await doDisconnect(); return; }
   if(!('serial' in navigator)){ showBanner('warn'); return; }
   if(!(await ensureLib())){ setStatus('error'); return; }
   let port;
-  try{ port = await navigator.serial.requestPort(); }
-  catch(e){ if(e && e.name==='NotFoundError'){ /* user cancelled */ return; } showBanner('err', e.message); return; }
+  let desktopPortMeta = null;
+  if(isDesktop){
+    const targetCom = $('#port-select')?.value || '';
+    if(!targetCom){ logLine(t('msg_no_port'),'warn'); return; }
+    desktopPortMeta = desktopPorts.find(p=>p.portName===targetCom) || { portName:targetCom, label:targetCom };
+    try{
+      await desktop.selectPendingPort(targetCom);
+      port = await navigator.serial.requestPort();
+    }catch(e){
+      if(e && e.name==='NotFoundError'){
+        logLine(`${t('msg_port_missing')} (${targetCom})`,'warn');
+        await refreshDesktopPorts(true);
+        return;
+      }
+      showBanner('err', e.message);
+      return;
+    }finally{
+      await desktop.clearPendingPort().catch(()=>{});
+    }
+  }else{
+    try{ port = await navigator.serial.requestPort(); }
+    catch(e){ if(e && e.name==='NotFoundError'){ /* user cancelled */ return; } showBanner('err', e.message); return; }
+  }
 
   portRef = port;
+  selectedDesktopPort = desktopPortMeta;
   const info = port.getInfo ? port.getInfo() : {};
-  const pname = info.usbVendorId!=null
-    ? `USB ${hex4(info.usbVendorId)}:${hex4(info.usbProductId)}`
-    : 'Serial Port';
+  const pname = desktopPortMeta
+    ? (desktopPortMeta.label || desktopPortMeta.portName)
+    : (info.usbVendorId!=null
+      ? `USB ${hex4(info.usbVendorId)}:${hex4(info.usbProductId)}`
+      : 'Serial Port');
   setPortLine(pname, true);
   $('#btn-connect').querySelector('span').textContent=t('b_disconnect');
+  syncDesktopPortSelectDisabled();
 
   await identify();
 }
@@ -524,10 +872,11 @@ function adjustBootloaderOffset(name){
 async function doDisconnect(){
   if(monitoring) await stopMonitor();
   try{ await activeTransport?.disconnect(); }catch(e){}
-  activeTransport=null; portRef=null; chipReady=false;
+  activeTransport=null; portRef=null; selectedDesktopPort=null; chipReady=false;
   syncWatchdogFeedUi();
-  setPortLine(t('p_none'), false);
-  $('#btn-connect').querySelector('span').textContent=t('b_connect');
+  setPortLine(isDesktop?t('p_none_desktop'):t('p_none'), false);
+  $('#btn-connect').querySelector('span').textContent=isDesktop?t('b_connect_desktop'):t('b_connect');
+  syncDesktopPortSelectDisabled();
   resetChipCells(); setStatus('idle'); updateFlashBtn();
   logLine(t('msg_disconnected'),'dim');
 }
@@ -922,6 +1271,13 @@ function setBusy(b){
   $('#btn-flash').disabled = b || !chipReady;
   $('#btn-stop').disabled=!b;
   $('#btn-mon').disabled=b;
+  if(isDesktop){
+    const rfp=$('#btn-refresh-ports'); if(rfp) rfp.disabled=b;
+    const pd=$('#btn-pick-dir'); if(pd) pd.disabled=b;
+    const pf=$('#btn-pick-full'); if(pf) pf.disabled=b;
+    document.querySelectorAll('.row-browse').forEach(btn=>{ btn.disabled=b; });
+    syncDesktopPortSelectDisabled();
+  }
   if(!b) updateFlashBtn();
 }
 
@@ -1018,6 +1374,14 @@ function switchTab(tab){
 
 // ---------- session guard ----------
 async function guardSession(){
+  if(isDesktop){
+    document.body.classList.add('desktop');
+    $('#nav-admin')?.classList.add('hide');
+    const box=$('#userbox'); if(box) box.style.display='none';
+    const bsub=$('#brand-sub'); if(bsub) bsub.textContent='esptool-js · Desktop (Windows COM) · ESP32 / S2 / S3 / C3 / C6 / H2';
+    const csub=$('#conn-sub'); if(csub) csub.textContent='Windows COM';
+    return { user:'local', role:'local' };
+  }
   const info = await me();
   if(!info){ location.href = 'login.html'; return null; }
   const box = $('#userbox');
@@ -1075,6 +1439,46 @@ async function init(){
 
   // pre-load library in background (best effort)
   if('serial' in navigator) ensureLib();
+
+  if(isDesktop){
+    // Prevent default browser file-open when dropping files outside a drop zone
+    ['dragover','drop'].forEach(ev=>window.addEventListener(ev, e=>e.preventDefault()));
+    $('#btn-refresh-ports')?.addEventListener('click',()=>refreshDesktopPorts(false));
+    $('#port-select')?.addEventListener('change',e=>{ if(e.target.value) desktop.saveLastPort(e.target.value).catch(()=>{}); });
+    $('#btn-pick-dir')?.addEventListener('click',pickDesktopDir);
+    $('#btn-pick-full')?.addEventListener('click',pickDesktopFullFile);
+    bindDesktopDropZone($('#full-flash-panel'), dropDesktopFullFile);
+
+    desktop.onPortsChanged(ports=>{
+      renderDesktopPorts(ports);
+      if(!busy && portRef && selectedDesktopPort && !ports.some(p=>p.portName===selectedDesktopPort.portName)){
+        logLine(`${t('msg_port_unplugged')} (${selectedDesktopPort.portName})`,'warn');
+        doDisconnect();
+      }
+    });
+    navigator.serial?.addEventListener('disconnect', e=>{
+      if(!busy && portRef && (!e.target || e.target===portRef)){
+        logLine(t('msg_port_unplugged'),'warn');
+        doDisconnect();
+      }
+      refreshDesktopPorts(true);
+    });
+
+    const [settings, appInfo] = await Promise.all([
+      desktop.getInitialSettings().catch(()=>({})),
+      desktop.getAppInfo().catch(()=>null),
+    ]);
+    if(appInfo?.version){
+      const ls=$('#lib-status');
+      if(ls) ls.textContent=`GD6 Flasher Desktop v${appInfo.version} · esptool-js v0.5.7`;
+    }
+    desktopFirmwareDir = settings?.firmwareDir || '';
+    renderLocalDirBar();
+    await refreshDesktopPorts(true, { preferredPort: settings?.lastPortName || '' });
+    await refreshFileList(true);
+    return;
+  }
+
   // fetch available images from backend
   refreshFileList();
   // re-sync when returning from the management console

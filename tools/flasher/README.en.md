@@ -1,6 +1,6 @@
 # ESP32 Serial Flasher (Standalone)
 
-[简体中文](./README.md) | [English](./README.en.md) | [返回项目导航 / Project navigation](../../README.md)
+[简体中文](./README.md) | [English](./README.en.md) | [Windows Desktop Flasher](../flasher-desktop/README.en.md) | [返回项目导航 / Project navigation](../../README.md)
 
 A self-contained, offline-capable **ESP32 WebSerial flasher** with a **firmware management console**. It is based on Espressif's official `esptool-js` and flashes locally connected ESP32 chips (ESP32 / S2 / S3 / C3 / C6 / H2) over USB serial from a desktop browser.
 

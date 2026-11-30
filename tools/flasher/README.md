@@ -1,6 +1,6 @@
 # ESP32 串口烧录工具 (Standalone)
 
-[简体中文](./README.md) | [English](./README.en.md) | [返回项目导航 / Project navigation](../../README.md)
+[简体中文](./README.md) | [English](./README.en.md) | [Windows 桌面端](../flasher-desktop/README.md) | [返回项目导航 / Project navigation](../../README.md)
 
 一个自包含、可离线的 **ESP32 WebSerial 串口烧录工具** + **固件管理后台**。基于
 Espressif 官方 `esptool-js`，在桌面浏览器里通过 USB 串口烧录连接到本机的 ESP32

@@ -2,10 +2,10 @@ import { expect, test } from '@playwright/test';
 
 import { API_ROUTE_CONTRACT, installApiFixture } from './api-fixture';
 
-test('fixture 穷举处理 38 个 method + path API 契约', async ({ page }) => {
+test('fixture 穷举处理 43 个 method + path API 契约', async ({ page }) => {
   const fixture = await installApiFixture(page);
-  expect(API_ROUTE_CONTRACT).toHaveLength(38);
-  expect(new Set(API_ROUTE_CONTRACT.map(([method, path]) => `${method} ${path}`)).size).toBe(38);
+  expect(API_ROUTE_CONTRACT).toHaveLength(43);
+  expect(new Set(API_ROUTE_CONTRACT.map(([method, path]) => `${method} ${path}`)).size).toBe(43);
   await page.goto('/api/status');
   fixture.calls.length = 0;
 

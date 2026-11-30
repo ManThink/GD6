@@ -10,7 +10,7 @@ GD6 使用一个独立的 MQTT 客户端提供远程配置 RPC。该客户端与
 
 - 消息编码：UTF-8 JSON。
 - 操作：`get`、`set`、`restart`。
-- 配置域：`ethernet`、`wifi`、`lora`、`cellular`、`mqtt_bridge`、`station`。
+- 配置域：`ethernet`、`wifi`、`lora`、`cellular`、`mqtt_bridge`、`station`、`ntp`、`wireguard`（以及只读状态域 `status`、`cellular_status`、`mqtt_bridge_status`、`wireguard_status`）。
 - 最大请求 payload：4096 bytes。
 - 请求、RPC 响应与主动状态使用配置项 `qos`；响应和主动状态的 retain 固定为 `0`。
 - `config_rpc` 也由 Web REST API 复用，但本文只定义 MQTT Remote Config 通道。
@@ -840,7 +840,13 @@ Publish-RemoteConfig @{ request_id = 'get-station-001'; auth = $devicePassword; 
 Publish-RemoteConfig @{ request_id = 'get-status-001'; auth = $devicePassword; op = 'get'; domain = 'status'; data = @{} }
 Publish-RemoteConfig @{ request_id = 'get-cellular-status-001'; auth = $devicePassword; op = 'get'; domain = 'cellular_status'; data = @{} }
 Publish-RemoteConfig @{ request_id = 'get-mqtt-bridge-status-001'; auth = $devicePassword; op = 'get'; domain = 'mqtt_bridge_status'; data = @{} }
+Publish-RemoteConfig @{ request_id = 'get-wireguard-001'; auth = $devicePassword; op = 'get'; domain = 'wireguard'; data = @{} }
+Publish-RemoteConfig @{ request_id = 'get-wireguard-status-001'; auth = $devicePassword; op = 'get'; domain = 'wireguard_status'; data = @{} }
 ```
+
+> **WireGuard 域说明**：
+> - `domain: "wireguard"` 支持 `get` / `set`，持久化于 `/spiffs/wireguard_config.json`，`set` 后热生效（无需重启）。`get` 不回传明文 `private_key` 与 `peer.preshared_key`，改为返回 `private_key_set`、`public_key`（由私钥实时派生）和 `peer.preshared_key_set`；`set` 时省略或传空串 `""` 保留既有密钥，传 `peer.clear_preshared_key: true`（或 `peer.preshared_key: null`）可清除已存 PSK。`peer.allowed_ips` 支持 1～8 条 IPv4 CIDR（含 `0.0.0.0/0` 全局隧道模式）。
+> - `domain: "wireguard_status"` 为只读状态域（`set` 返回 `404`），返回 `enabled`、`state`、`peer_up`、`time_synced`、`interface_ip`、`public_key`、`endpoint`、`endpoint_ip`、`uplink`、`routing_mode`、`last_handshake_epoch`、`last_handshake_age_s`、`uptime_s`、`tx_bytes`、`rx_bytes`、`tx_packets`、`rx_packets`、`handshake_count`、`last_error`。
 
 ### 8.3 六个配置 domain 的代表性 SET
 

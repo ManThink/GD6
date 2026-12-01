@@ -370,9 +370,54 @@ command_result send_sms(CommandableIf *t, const std::string &number, const std::
 }
 
 
+static int baud_to_cmux_port_speed(int baud)
+{
+    /* 3GPP TS 27.007 / SIMCom A76xx AT+CMUX <port_speed> mapping */
+    switch (baud) {
+    case 9600:   return 1;
+    case 19200:  return 2;
+    case 38400:  return 3;
+    case 57600:  return 4;
+    case 115200: return 5;
+    case 230400: return 6;
+    case 460800: return 7;
+    case 921600: return 8;
+    default:     return 0;
+    }
+}
+
 command_result set_cmux(CommandableIf *t)
 {
     ESP_LOGV(TAG, "%s", __func__ );
+    /* Pass explicit <port_speed> matching the active UART baud rate and N1=127
+     * (matching CMux::write's 127-byte max payload and avoiding 1500-byte CMUX
+     * frames overflowing DTE defragment buffers). Some modems (e.g. A7670C-LNXV)
+     * default AT+CMUX=0 to port_speed=5 (115200), which breaks a 921600 link.
+     * If a modem rejects the 4-parameter form with ERROR, fall back to AT+CMUX=0. */
+    std::string ipr_out;
+    int speed_code = 0;
+    if (generic_get_string(t, "AT+IPR?\r", ipr_out, 1000) == command_result::OK) {
+        constexpr std::string_view pattern = "+IPR:";
+        auto pos = ipr_out.find(pattern);
+        if (pos != std::string::npos) {
+            pos += pattern.size();
+            while (pos < ipr_out.size() && ipr_out[pos] == ' ') {
+                pos++;
+            }
+            int baud = 0;
+            if (std::from_chars(ipr_out.data() + pos, ipr_out.data() + ipr_out.size(), baud).ec == std::errc{}) {
+                speed_code = baud_to_cmux_port_speed(baud);
+            }
+        }
+    }
+    if (speed_code > 0) {
+        std::string cmd = "AT+CMUX=0,0," + std::to_string(speed_code) + ",127\r";
+        auto ret = generic_command_common(t, cmd);
+        if (ret != command_result::FAIL) {
+            return ret;
+        }
+        ESP_LOGW(TAG, "AT+CMUX with explicit speed=%d rejected; falling back to AT+CMUX=0", speed_code);
+    }
     return generic_command_common(t, "AT+CMUX=0\r");
 }
 

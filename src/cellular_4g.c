@@ -569,7 +569,10 @@ static void collect_modem_info(bool query_operator)
 #define UART_HW_FIFO_LEN(uart_nr) UART_FIFO_LEN
 #endif
 
-/* 先把 MCU RTS/CTS 接到 UART，但先不打开 CTS 门控，避免二线 AT 被卡住。 */
+/* 只补挂 MCU RTS/CTS，不开启 CTS 发送门控，避免 AT+IFC=2,2 发出前 TX 被卡住。
+ * 挂脚前先通过 uart_set_rts(1) 将 MCU RTS 置为低电平（有效，允许模组发送）：
+ * ESP32 在 UART_HW_FLOWCTRL_DISABLE 下默认 sw_rts=0 会输出高电平（禁止发送），
+ * A7670C-LNXV 收到 AT+IFC=2,2 后立即按 RTS 门控 TX，若此时 RTS 为高则连 OK 都发不出来。 */
 static esp_err_t attach_uart_flow_pins(void)
 {
     const int rts = CONFIG_CELLULAR_UART_RTS_GPIO;
@@ -580,10 +583,17 @@ static esp_err_t attach_uart_flow_pins(void)
         return ESP_ERR_INVALID_ARG;
     }
 
-    esp_err_t err = uart_set_pin(CELL_UART_PORT,
-                                 CONFIG_CELLULAR_UART_TX_GPIO,
-                                 CONFIG_CELLULAR_UART_RX_GPIO,
-                                 rts, cts);
+    esp_err_t err = uart_set_rts(CELL_UART_PORT, 1);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "uart_set_rts(1): %s", esp_err_to_name(err));
+        return err;
+    }
+
+    /* 传 UART_PIN_NO_CHANGE 保持 TX/RX 原样，避免 uart_release_pin 瞬间关断 TX 输出。 */
+    err = uart_set_pin(CELL_UART_PORT,
+                       UART_PIN_NO_CHANGE,
+                       UART_PIN_NO_CHANGE,
+                       rts, cts);
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "uart_set_pin(MCU RTS=%d, MCU CTS=%d): %s",
                  rts, cts, esp_err_to_name(err));
@@ -660,15 +670,12 @@ static esp_err_t sync_modem_boot_uart(int *current_baud)
 
 static esp_err_t climb_uart_hw_flow_and_baud(int current_baud)
 {
-    /* 先接 RTS/CTS 脚但不门控 TX。A7670 同名相连：MCU RTS→模组 RTS（输入），
-     * MCU CTS←模组 CTS（输出）。 */
-    esp_err_t err = attach_uart_flow_pins();
-    if (err != ESP_OK)
-        return err;
+    esp_err_t err;
 
     if (current_baud != CONFIG_CELLULAR_UART_BAUDRATE) {
         /* A7670 发完 AT+IPR 立刻切速；在旧波特率上等 OK 会把 921600 的
-         * 边沿当成 Rx Break。命令写出后马上改 ESP 波特率。 */
+         * 边沿当成 Rx Break。命令写出后马上改 ESP 波特率。切速期间保持纯二线，
+         * 不碰 RTS/CTS。 */
         char ipr_cmd[24];
         int n = snprintf(ipr_cmd, sizeof(ipr_cmd), "AT+IPR=%d\r",
                          CONFIG_CELLULAR_UART_BAUDRATE);
@@ -701,6 +708,13 @@ static esp_err_t climb_uart_hw_flow_and_baud(int current_baud)
         }
         ESP_LOGI(TAG, "AT sync OK at %d", CONFIG_CELLULAR_UART_BAUDRATE);
     }
+
+    /* 切速稳定后再挂 RTS/CTS（MCU RTS 已预置 LOW，CTS 门控暂不开）。
+     * A7670 同名相连：MCU RTS→模组 RTS（输入），MCU CTS←模组 CTS（输出）。 */
+    err = attach_uart_flow_pins();
+    if (err != ESP_OK)
+        return err;
+    vTaskDelay(pdMS_TO_TICKS(10));
 
     ESP_LOGI(TAG, "AT+IFC=2,2 (HW flow control)");
     err = esp_modem_set_flow_control(s.dce, CELL_IFC_HW, CELL_IFC_HW);

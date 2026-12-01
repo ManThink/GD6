@@ -63,9 +63,11 @@ class CellularFixedBaudrateContractTest(unittest.TestCase):
         self.assertIn("do not AT&W", climb)
         self.assertNotIn("esp_modem_store_profile", climb)
         baud = climb.index("uart_write_bytes(CELL_UART_PORT, ipr_cmd")
+        attach = climb.index("attach_uart_flow_pins()")
         ifc = climb.index("esp_modem_set_flow_control")
         hwfc = climb.index("enable_uart_hw_flow_control")
-        self.assertLess(baud, ifc, "AT+IPR 必须在 AT+IFC 之前，且仍走二线")
+        self.assertLess(baud, attach, "AT+IPR 切速期间必须保持纯二线，切速后再挂 RTS/CTS")
+        self.assertLess(attach, ifc, "挂接 RTS/CTS 必须在 AT+IFC 之前")
         self.assertLess(ifc, hwfc, "AT+IFC 必须在打开 UART CTS 门控之前")
 
     def test_hw_flow_control_uses_mcu_rts_cts_same_name(self) -> None:
@@ -74,6 +76,16 @@ class CellularFixedBaudrateContractTest(unittest.TestCase):
         self.assertIn("CONFIG_CELLULAR_UART_CTS_GPIO", attach)
         self.assertNotIn("gpio_pullup_en", attach)
         self.assertNotIn("uart_set_hw_flow_ctrl", attach)
+        self.assertIn("uart_set_rts(CELL_UART_PORT, 1)", attach)
+        self.assertLess(
+            attach.index("uart_set_rts(CELL_UART_PORT, 1)"),
+            attach.index("uart_set_pin("),
+            "挂接 RTS 引脚前必须先将 MCU RTS 置低（有效），防止 A7670C-LNXV 立即门控 AT+IFC 的 OK",
+        )
+        self.assertRegex(
+            attach,
+            r"uart_set_pin\s*\(\s*CELL_UART_PORT\s*,\s*UART_PIN_NO_CHANGE\s*,\s*UART_PIN_NO_CHANGE\s*,",
+        )
         enable = self.function_body("src/cellular_4g.c", "enable_uart_hw_flow_control")
         self.assertIn("UART_HW_FLOWCTRL_CTS_RTS", enable)
         bringup = self.function_body("src/cellular_4g.c", "bringup_modem")
@@ -83,6 +95,29 @@ class CellularFixedBaudrateContractTest(unittest.TestCase):
             )
         ]
         self.assertIn("s.hw_reset_pending = true", climb_fail)
+
+    def test_cmux_negotiates_port_speed_and_n1_with_fallback(self) -> None:
+        mapper = self.function_body(
+            "components/esp_modem/src/esp_modem_command_library.cpp",
+            "baud_to_cmux_port_speed",
+        )
+        self.assertRegex(mapper, r"case\s+115200\s*:\s*return\s+5\s*;")
+        self.assertRegex(mapper, r"case\s+921600\s*:\s*return\s+8\s*;")
+        set_cmux = self.function_body(
+            "components/esp_modem/src/esp_modem_command_library.cpp",
+            "set_cmux",
+        )
+        self.assertIn('AT+IPR?\\r', set_cmux)
+        self.assertIn("baud_to_cmux_port_speed", set_cmux)
+        self.assertIn('"AT+CMUX=0,0,"', set_cmux)
+        self.assertIn('",127\\r"', set_cmux)
+        self.assertIn("command_result::FAIL", set_cmux)
+        self.assertIn('"AT+CMUX=0\\r"', set_cmux)
+        self.assertLess(
+            set_cmux.index('"AT+CMUX=0,0,"'),
+            set_cmux.index('"AT+CMUX=0\\r"'),
+            "应优先按当前波特率发 AT+CMUX=0,0,<speed>,127，被拒时再回退 AT+CMUX=0",
+        )
 
     def test_legacy_json_baudrate_is_neither_loaded_nor_saved(self) -> None:
         load = self.function_body("src/cellular_4g.c", "cellular_config_load")
